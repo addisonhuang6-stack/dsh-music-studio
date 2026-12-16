@@ -147,3 +147,12 @@ def select(engine,name):
             if bank:
                 return choice,bank
     raise ValueError(f'No {engine} samples for {name} under {ROOT}')
+
+if __name__ == '__main__':
+    import json
+    print(json.dumps({
+        'gm': complete(ROOT/'GeneralUser-GS.sf2',b'sfbk') and bool(
+            shutil.which('fluidsynth') or Path('/opt/homebrew/bin/fluidsynth').is_file()),
+        'vsco': {name:len(regions('vsco',name)) for name in VSCO},
+        'vpo': {name:len(regions('vpo',name)) for name in VPO},
+    },indent=2))

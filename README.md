@@ -23,6 +23,7 @@ dark, epic and dance. Mood changes occur at bar boundaries. See --help for names
 ## Optional sample libraries
 
 Set DSH_SAMPLES or use ~/.dsh/music-library/samples. Keep these assets outside Git.
+Run `python3 scripts/sampler.py` to check FluidSynth and count readable sample regions per patch.
 
 * **gm** — Install [FluidSynth](https://www.fluidsynth.org/) on PATH (macOS Homebrew formula fluid-synth). Put [GeneralUser-GS.sf2](https://github.com/mrbumpy409/GeneralUser-GS) directly inside the samples folder. See the [bank license](https://github.com/mrbumpy409/GeneralUser-GS/blob/main/documentation/LICENSE.txt). The engine uses bank 0 and a percussion channel. Set a track's program field to a zero-based GM program, 0–127.
 * **vsco** — Extract the [VSCO 2 CE SFZ branch](https://github.com/sgossner/VSCO-2-CE/tree/SFZ) into VSCO/ so that FHornSus.sfz is directly inside it. Supported patches are horn, violin, cello, flute and timpani. Recordings by Sam Gossner and Simon Dalzell, sample cutting by Elan Hickler, CC0.

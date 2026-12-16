@@ -88,7 +88,7 @@ def render(score, out, stems=False):
                      else tone(tr['instrument'],n,length*beat))
                 mono[i:i+len(y)] += y*vel
         if engine=='gm':
-            mono = sampler.gm_track(tr,beat,len(mix),RATE)
+            mono = sampler.gm_track(tr,beat,len(mix),RATE).astype(np.float32)
         if 'duration_s' in score:
             fade = min(frames, round(.18*RATE))
             mono[frames-fade:frames] *= np.linspace(1,0,fade)
