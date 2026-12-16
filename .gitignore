@@ -1,0 +1,12 @@
+*.wav
+*.sf2
+*.sfz
+*.mid
+*.sqlite*
+*.zip
+*.json
+*.log
+__pycache__/
+.DS_Store
+.venv/
+samples/
