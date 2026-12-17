@@ -62,7 +62,16 @@ def parse(text):
     seconds = float(duration[1])*(60 if duration[2].startswith(('m','分')) else 1) if duration else 30
     return moods or ['calm'],seconds,int(tempo[1]) if tempo else None,names,banned
 
-def compose(brief,seed,seconds=None,bpm=None,moods=None,instruments=None):
+def develop(motif,bar,bars):
+    """State a four-bar theme, answer it, fragment it, then bring it back."""
+    if bar<4 or bar>=bars-4:
+        return motif
+    if bar//4%2:
+        return [0,-motif[1],-motif[2],-motif[3]]
+    return [0,motif[1],1,1+motif[1]]
+
+
+def compose(brief,seed,seconds=None,bpm=None,moods=None,instruments=None,concert=False):
     found,duration,speed,names,banned = parse(brief)
     moods = moods or found
     seconds = duration if seconds is None else seconds
@@ -73,6 +82,8 @@ def compose(brief,seed,seconds=None,bpm=None,moods=None,instruments=None):
     if not 30<=bpm<=300:
         raise ValueError('Tempo must be 30–300 BPM')
     defaults = [n for m in moods for n in STYLES[m][4].split()]
+    if concert:
+        defaults = 'violin harp viola cello horn contrabass timpani'.split()
     chosen = instruments or [n for n in dict.fromkeys(names or defaults) if n not in banned]
     if not chosen or len(set(chosen))!=len(chosen):
         raise ValueError('Choose distinct instruments')
@@ -91,7 +102,29 @@ def compose(brief,seed,seconds=None,bpm=None,moods=None,instruments=None):
         _,_,minor,base,_ = STYLES[m]
         progressions[m] = rng.choice([base, [0,3,5,4], [0,5,3,6] if minor else [0,2,3,4]])
     sections = []
+    if concert:
+        from refine import RANGES
+        for n,tr in tracks.items():
+            if melodic and n==melodic[0]:
+                tr['role']='lead'
+                if n in sampler.VPO and n!='harp':
+                    tr['articulation']='legato'
+            elif n in ('contrabass','bass','tuba'):
+                tr['role']='bass'
+            elif n in ('timpani',*DRUMS):
+                tr['role']='accent'
+            else:
+                tr['role']='support'
     def add(n,t,d,p,v):
+        if concert and n in RANGES:
+            lo,hi=RANGES[n]
+            def fit(note):
+                while note<lo:
+                    note+=12
+                while note>hi:
+                    note-=12
+                return note
+            p=sorted(set(map(fit,p))) if isinstance(p,list) else fit(p)
         if t<total-1e-8:
             tracks[n]['events'].append([t,min(d,total-t),p,round(v,3)])
     for i in range(bars):
@@ -105,6 +138,9 @@ def compose(brief,seed,seconds=None,bpm=None,moods=None,instruments=None):
             return root+12*(k//7)+scale[k%7]
         last = i==bars-1
         degree = 0 if last else progressions[mood][i%4]
+        if concert and bars>=4 and i==bars-2:
+            degree=4
+        phrase=develop(motif,i,bars) if concert else motif
         chord = [pitch(degree+k) for k in (0,2,4)]
         t = 4*i
         pulse = mood in ('dance','epic','happy')
@@ -118,7 +154,7 @@ def compose(brief,seed,seconds=None,bpm=None,moods=None,instruments=None):
                 for j in pattern:
                     add(n,t+j,.35,36,level*(.7 if j%1 else 1))
             elif n=='timpani':
-                add(n,t,.9,36 if degree%2==0 else 43,level*.75)
+                add(n,t,.9,(36+chord[0]%12) if concert else (36 if degree%2==0 else 43),level*.75)
             elif n in ('bass','contrabass'):
                 for j in ([0,2] if pulse else [0]):
                     add(n,t+j,1.8 if pulse else 3.8,chord[0]-24,level)
@@ -130,12 +166,19 @@ def compose(brief,seed,seconds=None,bpm=None,moods=None,instruments=None):
                     add(n,t,4,root+12,level)
                 else:
                     for j,pos in enumerate(rhythm):
-                        step = motif[j%4] if i%4!=3 else [4,3,2,1][j%4]
+                        step = phrase[j%4] if i%4!=3 else [4,3,2,1][j%4]
                         if j==len(rhythm)-1 and i%2:
                             step += rng.choice([-1,1])
                         length = (rhythm+[4])[j+1]-pos
                         add(n,t+pos,length*.93,pitch(degree+step)+ (12 if degree<3 else 0),
                             level*(1 if j==0 else .82))
+            elif concert and n in ('horn','oboe','clarinet','viola','violin','flute'):
+                # Hold a common tone, answer the soloist at the end of a phrase.
+                if i%4==2 and not last:
+                    add(n,t,1.9,chord[2],level*.47)
+                    add(n,t+2,1.85,chord[1],level*.54)
+                else:
+                    add(n,t,3.95,chord[1 if n!='horn' else 0],level*.46)
             elif n in ('strings','organ','viola','cello','horn','choir'):
                 add(n,t,4,chord[0]-12 if n in ('cello','horn') else chord,level*.53)
             elif n in ('flute','bell'):
@@ -148,7 +191,7 @@ def compose(brief,seed,seconds=None,bpm=None,moods=None,instruments=None):
         events=tr['events']
         if events:
             events[-1][1]=total-events[-1][0]
-    return dict(brief=brief,seed=seed,bpm=bpm,duration_s=seconds,sections=sections,
+    return dict(brief=brief,concert=concert,seed=seed,bpm=bpm,duration_s=seconds,sections=sections,
                 tracks=[tr for tr in tracks.values() if tr['events']])
 
 if __name__=='__main__':
@@ -162,12 +205,21 @@ if __name__=='__main__':
     p.add_argument('--instruments',nargs='+',choices=list(sampler.GM))
     p.add_argument('--stems',action='store_true')
     p.add_argument('--engine',choices=sampler.ENGINES)
+    p.add_argument('--concert',action='store_true',help='Develop a theme and use the concert renderer')
+    p.add_argument('--refine',action='store_true',help='Run concert mode with two-pass checks and stems')
     a=vars(p.parse_args())
+    review=a.pop('refine')
+    if review:
+        a['concert']=True
     engine=a.pop('engine')
     out=a.pop('output')
     stems=a.pop('stems')
     score=compose(**a)
     score['engine']=engine or ('auto' if any(t['instrument'] not in (*VOICES,*DRUMS) for t in score['tracks']) else 'synth')
+    if review:
+        from refine import refine
+        print(json.dumps(refine(score,out),indent=2))
+        raise SystemExit
     out.mkdir(parents=True,exist_ok=False)
     (out/'score.json').write_text(json.dumps(score,ensure_ascii=False,indent=2))
     print(render(score,out/'music.wav',stems))

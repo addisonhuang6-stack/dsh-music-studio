@@ -37,9 +37,46 @@ DSH_TEST_LIBRARIES=1 python3 -m unittest discover -s scripts/tests
 **auto** tries VPO, VSCO, then GM per instrument. Explicit track engine values
 override the score default. Missing requested banks raise an error. Synth scores
 use piano, guitar, bass, flute, strings, organ, bell, kick, snare and hat.
-The SFZ reader uses nearest root pitch, linear interpolation and an amplitude
-envelope. It does not implement the full SFZ spec, key switches, loops, or
-scripted dynamics. Long notes can end at sample boundaries.
+The legacy renderer uses nearest root pitch and linear interpolation.
+Existing scores keep their original rendering path unless concert mode is enabled.
+
+## Concert mode
+
+```sh
+python3 scripts/compose.py "dark to hopeful" overture --seconds 60 --bpm 80 --seed 42 --engine auto --refine
+python3 scripts/refine.py first-light/score.json new-edition
+python3 scripts/ensemble.py new-edition/score.json replay.wav --stems
+```
+
+Use --concert on compose.py for a single render with theme development, register
+adjustments and orchestral defaults. Long pieces can invert a motif, fragment it
+and return to it. Use --refine for two passes with an editable score, stems and
+review.json. For an existing score, refine.py preserves the original file and
+writes to a new directory. It repairs overlapping single-note retriggers and
+flags range issues. Its first pass measures the repaired arrangement, then
+adjusts gains by up to 3 dB per track based on active-window RMS and role.
+Roles are lead, support, pulse, bass and accent. Specify them for finer control.
+The first eligible melody is the default lead. The final pass checks duration,
+silence and clipping. These signal measurements cannot judge musical quality.
+
+Score settings include concert (true), seed (integer), room (0–0.5, default
+0.105 in concert mode), and humanize (0–1, default 0.65). The stereo room is
+procedural. SFZ timing and velocity variations are repeatable. Each track can
+have expression as [beat, multiplier] points (0–2). Example track options:
+
+```json
+{"instrument":"cello","role":"pulse","articulation":"staccato",
+ "articulations":[[8,16,"pizzicato"]],"expression":[[0,0.6],[16,1.1]]}
+```
+
+Articulation intervals use inclusive start and exclusive end beats. With concert
+mode, VPO supports selected staccato, string pizzicato and tremolo, and timpani
+roll patches. The auto setting tries staccato for short VPO notes. Unsupported
+explicit SFZ patches raise an error. On VPO and VSCO, sustain and legato use
+sample-body looping and envelope overlap. These are simulated transitions.
+Key and velocity ranges, velocity crossfades and alternating takes depend on the
+patch. No full SFZ interpreter or key switches. GM and synth use their own
+articulation behavior and share the room and expression controls.
 
 ## Score format
 

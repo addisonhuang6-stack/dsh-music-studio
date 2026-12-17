@@ -3,6 +3,7 @@ import argparse, json, subprocess, wave
 from pathlib import Path
 import numpy as np
 import sampler
+import performance
 
 RATE = 44100
 # harmonic amplitudes, attack, exponential decay, vibrato
@@ -71,7 +72,12 @@ def render(score, out, stems=False):
         if not 1 <= frames <= 600*RATE or frames > len(mix):
             raise ValueError('Score must cover the target duration')
     sources = [sampler.select(tr.get("engine",score.get("engine","synth")),tr["instrument"]) for tr in tracks]
-    def track(tr,source):
+    concert = score.get("concert", False)
+    wet = score.get('room',.105 if concert else 0)
+    timing = score.get('humanize',.65)
+    if not 0<=wet<=.5 or not 0<=timing<=1:
+        raise ValueError('room must be 0..0.5, humanize must be 0..1')
+    def track(tr,source,index):
         engine,bank = source
         mono = np.zeros(len(mix),dtype=np.float32)
         pan, gain = tr.get('pan',0), tr.get('gain',.7)
@@ -80,29 +86,41 @@ def render(score, out, stems=False):
         for start,length,notes,vel in tr['events']:
             if start<0 or length<=0 or not 0<=vel<=1:
                 raise ValueError('Invalid event')
-            if engine=='gm':
+            if engine=='gm' or (concert and bank):
                 continue
             i = round(start*beat*RATE)
             for n in notes if isinstance(notes,list) else [notes]:
                 y = (sampler.sample_tone(bank,n,length*beat,vel,RATE) if bank
                      else tone(tr['instrument'],n,length*beat))
                 mono[i:i+len(y)] += y*vel
+        if concert and bank:
+            mono = performance.perform(tr,engine,beat,len(mix),RATE,
+                                       score.get('seed',42)+index,timing)
         if engine=='gm':
             mono = sampler.gm_track(tr,beat,len(mix),RATE).astype(np.float32)
-        if 'duration_s' in score:
+        if tr.get('expression'):
+            points,levels = np.array(tr['expression'],dtype=float).T
+            if np.any(np.diff(points)<=0) or not np.all((levels>=0)&(levels<=2)):
+                raise ValueError('Expected ascending expression beats and levels 0..2')
+            mono *= np.interp(np.arange(len(mono)),points*beat*RATE,levels)
+        audio = mono[:,None]*np.sqrt(np.array([1-pan,1+pan],dtype='f')/2)*gain
+        if wet:
+            for channel in (0,1):
+                audio[:,channel] += performance.room(mono,RATE,channel)*(gain*wet)
+        if 'duration_s' in score or wet:
             fade = min(frames, round(.18*RATE))
-            mono[frames-fade:frames] *= np.linspace(1,0,fade)
-        return mono[:,None]*np.sqrt(np.array([1-pan,1+pan],dtype='f')/2)*gain
+            audio[frames-fade:frames] *= np.linspace(1,0,fade)[:,None]
+        return audio
     peak = 0
-    for tr,source in zip(tracks,sources):
-        audio = track(tr,source)
+    for index,(tr,source) in enumerate(zip(tracks,sources)):
+        audio = track(tr,source,index)
         peak = max(peak,float(abs(audio).max()))
         mix += audio
     scale = .92/max(peak,float(abs(mix).max()),1e-6)
     save(out,mix[:frames]*scale)
     if stems:
         for i,tr in enumerate(tracks):
-            save(out.with_suffix(f".{i+1}-{tr['instrument']}.wav"),track(tr,sources[i])[:frames]*scale)
+            save(out.with_suffix(f".{i+1}-{tr['instrument']}.wav"),track(tr,sources[i],i)[:frames]*scale)
 
     return [s[0] for s in sources]
 
@@ -113,8 +131,11 @@ if __name__ == '__main__':
     p.add_argument('--stems',action='store_true')
     p.add_argument('--play',action='store_true')
     p.add_argument('--engine',choices=sampler.ENGINES)
+    p.add_argument('--concert',action='store_true')
     args = p.parse_args()
     score=json.loads(args.score.read_text())
+    if args.concert:
+        score['concert']=True
     if args.engine:
         score['engine']=args.engine
     print(render(score,args.out,args.stems))
