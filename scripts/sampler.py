@@ -156,3 +156,95 @@ if __name__ == '__main__':
         'vsco': {name:len(regions('vsco',name)) for name in VSCO},
         'vpo': {name:len(regions('vpo',name)) for name in VPO},
     },indent=2))
+
+
+# -- tempo-aware GM rendering (opt-in; legacy gm_track above is untouched) ----
+import random as _random
+
+GM_VIBRATO = dict(piccolo=(6.0, 5.2), flute=(7.0, 5.0), oboe=(6.0, 5.4), clarinet=(5.0, 4.8),
+                  saxophone=(8.0, 4.8), horn=(5.0, 4.6), trumpet=(4.0, 5.0),
+                  trombone=(4.0, 4.6), tuba=(3.0, 4.4), choir=(7.0, 5.2),
+                  strings=(8.0, 5.4), violin=(9.0, 5.6), viola=(8.0, 5.4), cello=(9.0, 5.2))
+GM_TIMING_MS = dict(piccolo=6.0, flute=6.0, oboe=6.0, clarinet=6.0, saxophone=6.0, horn=8.0,
+                    trumpet=8.0, trombone=8.0, tuba=8.0, choir=9.0, strings=10.0,
+                    violin=10.0, viola=10.0, cello=10.0, piano=3.0, harp=4.0, guitar=4.0,
+                    bass=4.0, bell=2.0, organ=3.0, kick=2.0, snare=2.0, hat=2.0)
+
+
+def _pitch_wheel(semitones, channel=0):
+    val = 8192 + int(round(max(-2.0, min(2.0, float(semitones))) / 2.0 * 8191))
+    val = max(0, min(16383, val))
+    return (0xE0 | channel, val & 0x7F, (val >> 7) & 0x7F)
+
+
+def gm_track_timed(tr, tempo, frames, rate, options=None, seed=0):
+    """Tempo-aware GM track with optional pitch bend, vibrato and humanisation."""
+    name = tr['instrument']
+    program = tr.get('program', GM[name])
+    if not isinstance(program, int) or not 0 <= program <= 127:
+        raise ValueError('GM program must be 0..127')
+    channel = 9 if name in DRUM_KEYS else 0
+    opts = options
+    rng = _random.Random(seed * 7919 + 17)
+    human = float(opts.get('humanize', 0.0)) if opts else 0.0
+    window_ms = GM_TIMING_MS.get(name, 4.0) * human
+    events = []
+    pb = tr.get('pitch_bend')
+    pb_pts = sorted((float(p[0]), float(p[1])) for p in pb) if (pb and channel != 9 and
+                                                                 (not opts or opts.get('pitch_bend', True))) else []
+    for start, duration, notes, velocity in tr['events']:
+        if not velocity:
+            continue
+        if opts and window_ms > 0:
+            delay_ms = rng.uniform(0.0, window_ms) if start % 4 == 0 else rng.uniform(-0.35 * window_ms, 0.65 * window_ms)
+        else:
+            delay_ms = 0.0
+        tick = round(tempo.time_for_start(start) * 1000 + delay_ms)
+        tick_off = round(tempo.time(start + duration) * 1000)
+        vel = velocity
+        if opts and human > 0:
+            vel = max(0.01, min(1.0, velocity * (1 + rng.uniform(-0.035, 0.035) * human)))
+        for n in notes if isinstance(notes, list) else [notes]:
+            key = DRUM_KEYS.get(name, n)
+            events.append((tick, 144 + channel, key, max(1, round(vel * 127))))
+            events.append((tick_off, 128 + channel, key, 0))
+        # GM vibrato for sustained melodic notes (per-channel pitch wheel)
+        if (opts and channel != 9 and name in GM_VIBRATO and opts.get('vibrato', 0) > 0
+                and (tick_off - tick) >= 430):
+            depth, rate_hz = GM_VIBRATO[name]
+            cents = depth * float(opts['vibrato']) * (1 + rng.uniform(-0.12, 0.12))
+            vr = rate_hz * (1 + rng.uniform(-0.06, 0.06))
+            onset = rng.uniform(150, 320)
+            base_bend = float(np.interp(tempo.beat(tick / 1000.0), [p[0] for p in pb_pts], [p[1] for p in pb_pts])) if pb_pts else 0.0
+            t = onset
+            while tick + t < tick_off - 20:
+                ramp = min(1.0, (t - onset) / 220.0)
+                bend = base_bend + (cents / 100.0) * ramp * np.sin(2 * np.pi * vr * (t - onset) / 1000.0)
+                events.append((round(tick + t),) + _pitch_wheel(bend, channel))
+                t += 28.0
+            events.append((tick_off, ) + _pitch_wheel(base_bend, channel))
+            continue
+        # explicit pitch bend points on melodic tracks without vibrato
+        if channel != 9 and pb_pts and not opts:
+            for b, semi in pb_pts:
+                events.append((round(tempo.time(b) * 1000),) + _pitch_wheel(semi, channel))
+    if channel != 9 and pb_pts and not (opts and name in GM_VIBRATO and opts.get('vibrato', 0) > 0):
+        for b, semi in pb_pts:
+            events.append((round(tempo.time(b) * 1000),) + _pitch_wheel(semi, channel))
+    body = bytearray([0, 192 + channel, program])
+    last = 0
+    for tick, *msg in sorted(events):
+        body.extend(vlq(max(0, tick - last)) + bytes(msg))
+        last = max(last, tick)
+    body.extend(bytes([0, 255, 47, 0]))
+    midi = b'MThd' + struct.pack('>IHHH', 6, 0, 1, 500) + b'MTrk' + struct.pack('>I', len(body)) + body
+    with tempfile.TemporaryDirectory() as tmp:
+        src = Path(tmp) / 'track.mid'
+        dest = Path(tmp) / 'track.wav'
+        src.write_bytes(midi)
+        subprocess.run([shutil.which('fluidsynth') or '/opt/homebrew/bin/fluidsynth',
+                        '-ni', '-q', '-R', '0', '-C', '0', '-r', str(rate), '-F', dest,
+                        ROOT / 'GeneralUser-GS.sf2', src], check=True, stdout=subprocess.DEVNULL)
+        with wave.open(str(dest), 'rb') as w:
+            data = np.frombuffer(w.readframes(frames), '<i2').reshape(-1, 2).mean(axis=1)
+        return np.pad(data, (0, frames - len(data))) / max(512, abs(data).max(initial=0)) * max(e[3] for e in tr['events'])

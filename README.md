@@ -4,6 +4,12 @@ Generate original 4/4 instrumental scores from short English or Chinese briefs.
 Render stereo WAV and aligned stems locally. A seed reproduces the score.
 The generator uses rules, motifs and chord progressions. It does not synthesize lyrics.
 
+The engine was upgraded (v2) with a **tempo map**, **dynamic orchestration**,
+**symphony-stage acoustics**, **per-instrument performance realism**, a
+**spectral mixing engine**, and an **automatic critic/iteration loop** (max 4
+rounds). Legacy scores still render byte-identically through the original code
+path.
+
 ## Quick start
 
 Use Python 3.12 with NumPy. The built-in synth needs no samples.
@@ -19,6 +25,25 @@ For DSH, put this folder under ~/.dsh/skills/dsh-music-studio.
 Use a new directory for each composition. Options override keyword detection.
 Duration 1–600 seconds, tempo 30–300 BPM. Moods are calm, sad, hopeful, happy,
 dark, epic and dance. Mood changes occur at bar boundaries. See --help for names.
+
+Modern engine quick tour:
+
+```sh
+# dynamic orchestration + per-section tempo + stage + auto mix (modern concert is the default)
+python3 scripts/compose.py "dark to hopeful to epic" overture --seconds 48 --engine auto \
+  --instruments violin flute oboe horn viola cello contrabass harp timpani --stems
+
+# two-pass tempo-aware refine with per-section role automation and mix report
+python3 scripts/compose.py "dark to hopeful to epic" edition --seconds 48 --engine auto \
+  --instruments violin flute oboe horn viola cello contrabass harp timpani --refine
+
+# bounded automatic critic loop (render -> analyse -> adjust -> re-render, max 4 rounds)
+python3 scripts/music_critic.py "dark to hopeful to epic" critique --seconds 48 --engine auto \
+  --instruments violin flute oboe horn viola cello contrabass harp timpani --rounds 4
+```
+
+`--classic` keeps the pre-upgrade concert composer for A/B comparison.
+Non-concert compose calls are unchanged.
 
 ## Optional sample libraries
 
@@ -37,8 +62,7 @@ DSH_TEST_LIBRARIES=1 python3 -m unittest discover -s scripts/tests
 **auto** tries VPO, VSCO, then GM per instrument. Explicit track engine values
 override the score default. Missing requested banks raise an error. Synth scores
 use piano, guitar, bass, flute, strings, organ, bell, kick, snare and hat.
-The legacy renderer uses nearest root pitch and linear interpolation.
-Existing scores keep their original rendering path unless concert mode is enabled.
+Existing scores keep their original rendering path unless modern keys are present.
 
 ## Concert mode
 
@@ -48,25 +72,149 @@ python3 scripts/refine.py first-light/score.json new-edition
 python3 scripts/ensemble.py new-edition/score.json replay.wav --stems
 ```
 
-Use --concert on compose.py for a single render with theme development, register
+Use `--concert` on compose.py for a single render with theme development, register
 adjustments and orchestral defaults. Long pieces can invert a motif, fragment it
-and return to it. Use --refine for two passes with an editable score, stems and
+and return to it. Use `--refine` for two passes with an editable score, stems and
 review.json. For an existing score, refine.py preserves the original file and
 writes to a new directory. It repairs overlapping single-note retriggers and
 flags range issues. Its first pass measures the repaired arrangement, then
-adjusts gains by up to 3 dB per track based on active-window RMS and role.
-Roles are lead, support, pulse, bass and accent. Specify them for finer control.
-The first eligible melody is the default lead. The final pass checks duration,
-silence and clipping. These signal measurements cannot judge musical quality.
+adjusts gains (within ±3 dB per track) based on tempo-aware active-window RMS and
+role. The final pass checks duration, silence and clipping. These signal
+measurements cannot judge musical quality.
 
-Score settings include concert (true), seed (integer), room (0–0.5, default
-0.105 in concert mode), and humanize (0–1, default 0.65). The stereo room is
-procedural. SFZ timing and velocity variations are repeatable. Each track can
-have expression as [beat, multiplier] points (0–2). Example track options:
+## Modern engine (v2)
+
+Modern features are opt-in via score keys (`tempo_map`, `holds`, `performance`,
+`acoustics`, `mix`, `modern`) or via compose.py concert mode (on by default).
+Scores without these keys use the original renderer unchanged.
+
+### 1. Dynamic tempo map — `scripts/tempo.py`
+
+A score can carry `tempo_map`: a list of `{beat, bpm, curve, hold_s}` points
+(`curve`: `step`, `linear`, `ease`; `hold_s` adds a fermata/pause in seconds at
+that beat), plus an optional top-level `holds: [{beat, seconds}]`. Every part
+shares one timeline; note, beat, expression and section positions are mapped
+through the same map; the actual duration is computed automatically and
+`sections` given as `start_beat` gain derived `start_s`.
 
 ```json
-{"instrument":"cello","role":"pulse","articulation":"staccato",
- "articulations":[[8,16,"pizzicato"]],"expression":[[0,0.6],[16,1.1]]}
+{"bpm": 102,
+ "tempo_map": [{"beat": 0, "bpm": 76.3, "curve": "step"},
+               {"beat": 28, "bpm": 95.0, "curve": "ease"},
+               {"beat": 56, "bpm": 126.7, "curve": "ease", "hold_s": 0.18},
+               {"beat": 81.6, "bpm": 109.0, "curve": "ease"}],
+ "holds": [{"beat": 56, "seconds": 0.18}]}
+```
+
+`TempoMap.time(beat)` is the arrival time; `time_for_start(beat)` includes any
+hold at that beat (notes on the beat start after the fermata); `beat(time)` is
+the inverse; `duration(end_beat)` gives the exact end time; constant maps reduce
+to legacy timing. Modern compose builds section-aware maps from mood tempos
+(accel./rit./fermata) normalised to the requested `duration_s` (exact to a few
+ms). Modern performance/GM renderers and refine use the same map.
+
+### 2. Dynamic orchestration & roles — `compose.py`, `refine.py`
+
+Initial role levels relative to `main_lead`:
+
+| role | level | typical use |
+|---|---|---|
+| `main_lead` | 0 dB | main melody (lead instrument can change per section) |
+| `counter_melody` | −4 dB | counter-melody / answering line |
+| `harmony` | −6 dB | inner lines, chord pads |
+| `rhythm` | −7 dB | arpeggios, comping, drums |
+| `background` | −10 dB | sustained beds |
+| `bass` | −5 dB | bass / contrabass / tuba |
+| `accent` | −4 dB (adjustable with `mix.accent_db`) | timpani, bells, hits |
+
+Tracks may declare `role` and/or `role_map: [{start_beat, end_beat, role}]`.
+Modern compose switches leads between sections, writes `role_map` segments and
+declares intentional overlaps with `lead_intent` (`unison`, `counterpoint`,
+`call_response`, `allowed`); `allow_lead_overlap: true` also accepts overlaps.
+`refine.py` detects overlapping `main_lead`/`lead` tracks, classifies them from
+the notes (same pitches → unison, interleaved onsets → call-response, different
+pitches together → counterpoint) and reports undeclared overlaps as **main
+melody competition** warnings. It balances gains against the role table (using
+base-role section levels for role-switching tracks) and writes the per-section
+role differences into each track's `expression` curve, so switching is audible
+in any renderer. The review records `role_automation`, `role_sections`,
+`role_conflicts`, `tempo` and `mix`.
+
+Legacy roles (`lead`, `support`, `pulse`, `bass`, `accent`) and their old
+offsets are still supported; scores using only those keep original refine
+behaviour and review format.
+
+### 3. Performance realism — `scripts/performance.py`, `sampler.py`
+
+`performance` on the score and/or track enables per-instrument realism:
+vibrato (cents/Hz per instrument, delayed onset), portamento on connected
+legato, track `pitch_bend` points `[[beat, semitones], ...]`, breath control and
+phrase-end trimming for winds, dynamic expression arcs, bowing envelope for
+strings, strum offsets for guitar/harp/piano, strum-like chord spread, and
+family-specific timing/velocity humanisation (downbeats are never rushed early).
+GM tracks get tempo-aware scheduling, vibrato via pitch-wheel streams and pitch
+bends through `gm_track_timed`. Legacy scalar calls and scores without
+`performance` use the original code and timing.
+
+### 4. Symphony acoustics — `scripts/acoustics.py`
+
+`acoustics: {stage, wet, early, hall_s, distance_atten_db, predelay_ms,
+hf_damping, ...}` places every instrument on a stage plan: timpani/percussion
+back, horns/trumpets/trombones/tuba behind woodwinds and harp, first violins
+left, cellos right, second violins/violas inner, conductor and audience front.
+Each instrument gets its own pan, depth, distance attenuation, reverb send,
+pre-delay, early-reflection pattern and HF damping (distance darkens the sound).
+`room` (0–0.5) still scales wet/early globally; `room: 0` is dry. Deterministic
+procedural hall impulse response — no external IR files.
+
+### 5. Mixing engine — `scripts/mixing.py`
+
+`mix` config controls a real spectral/ dynamics chain, not one global EQ:
+per-instrument/role high-pass and tone shaping, masking-aware cuts derived from
+the **actual stems** (lead vs accompaniment bands), optional dynamic EQ,
+sidechain compression (kick → bass/beds, or lead → beds; auto or explicit),
+bus compression, master EQ, stereo width, bass mono-ing, and a look-ahead
+limiter; plus pre-master gain staging. `mixing.py analyze` / `mix` CLI can
+inspect any stem folder. `render(..., mix_report=path)` writes a full report:
+EQ plans, compressor/limiter curves, masking before/after, sidechain jobs,
+master settings and gain staging. Stems are processed and carry the master
+curves, so `sum(stems) == mix` (within PCM rounding).
+
+### 6. Automatic critic & iteration — `scripts/music_critic.py`
+
+`music_critic.py` measures eight weighted heuristic dimensions: melody clarity
+20 %, harmony 15 %, orchestration balance 15 %, dynamics 15 %, timbre/performance
+naturalness 10 %, frequency conflict 10 %, structure & repetition 10 %,
+technical quality 5 %. It identifies concrete issues, changes only performance /
+mix / balance / expression / tempo-dynamics parameters (never notes), re-renders
+and keeps the best take, for at most **4 render/evaluate rounds** (early stop if
+no actions remain or two rounds fail to improve). Outputs: `music.wav`, stems,
+`score.json`, `mix-report.json`, `critic.json`, `critic-report.md`, `rounds/*.json`.
+
+**These scores are heuristic technical indicators, not human aesthetic
+judgement.** They are useful for finding masking, balance, dynamics, spectral
+and hygiene problems and for A/B iteration; they cannot replace listening.
+Notes are never rewritten, so deep structural or harmonic problems can only be
+reported, not fixed automatically.
+
+See [`UPGRADE_REPORT.md`](UPGRADE_REPORT.md) for measured before/after data on
+an original 48 s test piece, tempo-map verification and legacy compatibility
+checks.
+
+## Score format
+
+Score-level settings: `bpm`, optional `seed`, `concert`, `duration_s`, `room`
+(0–0.5), `humanize` (0–1), `engine`, `sections`, plus the modern keys above.
+
+Each track has `instrument`, optional `engine`, `program`, `role`, `role_map`,
+`lead_intent`, `gain` (0–1), `pan` (−1 to +1), `articulation`, `articulations`,
+`expression` (`[beat, multiplier 0–2]` points), `pitch_bend`
+(`[beat, semitones]`), and `events`. Each event is
+`[start beat, length in beats, MIDI note or chord, velocity 0–1]`. Include
+`duration_s` to trim and fade to an exact duration.
+
+```json
+{"bpm":90,"tracks":[{"instrument":"piano","events":[[0,2,[60,64,67],0.7]]}]}
 ```
 
 Articulation intervals use inclusive start and exclusive end beats. With concert
@@ -78,15 +226,22 @@ Key and velocity ranges, velocity crossfades and alternating takes depend on the
 patch. No full SFZ interpreter or key switches. GM and synth use their own
 articulation behavior and share the room and expression controls.
 
-## Score format
+Legacy scores (no modern keys) keep the original renderer, refine output format
+and byte-identical WAV output — verified against the previous release on
+`examples/dawn.json`, a legacy concert+refine baseline, and existing works.
 
-Each track has instrument, optional gain (0–1), pan (-1 to +1) and events.
-Each event is [start beat, length in beats, MIDI note or chord, velocity 0–1].
-Include duration_s to trim and fade to an exact duration.
+## Tests
 
-```json
-{"bpm":90,"tracks":[{"instrument":"piano","events":[[0,2,[60,64,67],0.7]]}]}
+```sh
+python3 -m unittest discover -s scripts/tests          # 63 engine tests, no samples required
+DSH_TEST_LIBRARIES=1 python3 -m unittest discover -s scripts/tests
 ```
+
+The suite covers the tempo map, acoustics/spatialisation, mixing DSP, modern
+performance (vibrato, portamento, pitch bend, breath, humanise, strum), dynamic
+roles/role_map/lead-conflict detection, legacy compatibility, the modern
+pipeline, the critic loop, and the original composer/sampler/performance tests.
+Sample-dependent tests skip automatically when the libraries are absent.
 
 The MIT license covers this repository's code and documentation. No sound banks,
 third-party samples or user music are distributed here.
