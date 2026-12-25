@@ -171,6 +171,59 @@ class MixingTests(unittest.TestCase):
         self.assertEqual(out2['report']['sidechain'], [])
         json.dumps(out2['report'])
 
+    def test_role_aware_sidechain_follows_active_lead(self):
+        rng = np.random.default_rng(3)
+        n = SR * 8
+        t = np.arange(n) / SR
+        violin = np.zeros((n, 2), dtype='f')
+        flute = np.zeros((n, 2), dtype='f')
+        piano = np.zeros((n, 2), dtype='f')
+        # first 4 s: violin is the (silent) main lead, flute is a loud counter-melody;
+        # second 4 s: flute becomes the main lead.  The bed should only duck when
+        # the *active* lead actually plays.
+        flute[:] = (rng.normal(size=(n, 2)) * 0.2).astype('f')
+        piano[:] = (np.sin(2 * np.pi * 330 * t) * 0.15).astype('f')[:, None] * np.ones((1, 2))
+        score = {
+            'tracks': [
+                {'instrument': 'violin', 'role': 'main_lead',
+                 'role_map': [{'start_beat': 0, 'end_beat': 4, 'role': 'main_lead'},
+                              {'start_beat': 4, 'end_beat': 8, 'role': 'counter_melody'}]},
+                {'instrument': 'flute', 'role': 'main_lead',
+                 'role_map': [{'start_beat': 0, 'end_beat': 4, 'role': 'counter_melody'},
+                              {'start_beat': 4, 'end_beat': 8, 'role': 'main_lead'}]},
+                {'instrument': 'piano', 'role': 'rhythm'},
+            ],
+            'sections': [{'start_beat': 0, 'start_s': 0.0}, {'start_beat': 4, 'start_s': 4.0}],
+            'tempo_map': [{'beat': 0, 'bpm': 60}, {'beat': 8, 'bpm': 60}],
+        }
+        base = mx.process(score, [violin, flute, piano], SR,
+                          {'auto_eq': False, 'auto_compress': False, 'sidechain': False,
+                           'auto_dynamic_eq': False})
+        out = mx.process(score, [violin, flute, piano], SR,
+                         {'auto_eq': False, 'auto_compress': False, 'sidechain': 'auto',
+                          'auto_dynamic_eq': False})
+        jobs = out['report']['sidechain']
+        self.assertEqual(len(jobs), 1)
+        self.assertTrue(jobs[0].get('follow_roles'))
+        self.assertEqual(jobs[0]['source'], ['violin', 'flute'])
+        self.assertEqual([s['source'] for s in jobs[0]['sections']], [['violin'], ['flute']])
+
+        def db(x):
+            return 20 * np.log10(max(1e-12, float(np.sqrt(np.mean(x ** 2)))))
+        p0, p1 = base['stems'][2], out['stems'][2]
+        first = db(p1[:SR * 4]) - db(p0[:SR * 4])
+        second = db(p1[SR * 4:]) - db(p0[SR * 4:])
+        self.assertLess(abs(first), 0.25)      # silent lead -> no ducking
+        self.assertLess(second, -0.5)           # active lead -> bed is ducked
+        # explicit role-aware job works too
+        out2 = mx.process(score, [violin, flute, piano], SR,
+                          {'auto_eq': False, 'auto_compress': False, 'auto_dynamic_eq': False,
+                           'sidechain': {'source': 'auto', 'targets': ['piano'],
+                                         'follow_roles': True, 'depth_db': 2.0}})
+        self.assertTrue(out2['report']['sidechain'][0].get('follow_roles'))
+        self.assertEqual(out2['report']['sidechain'][0]['targets'], ['piano'])
+
+
 
 if __name__ == '__main__':
     unittest.main()

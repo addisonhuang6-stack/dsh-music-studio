@@ -359,6 +359,12 @@ def compressor(x, sr=SR, threshold_db=-18.0, ratio=2.0, attack_ms=10.0, release_
 def sidechain_env(key, sr=SR, depth_db=2.0, attack_ms=8.0, release_ms=140.0,
                   threshold_db=None, range_db=8.0, hop=256):
     """Return a linear ducking gain curve derived from a key signal."""
+    arr = np.asarray(key, dtype=np.float32)
+    if arr.size == 0 or float(np.max(np.abs(arr))) < 1e-5:
+        # silent key: never duck (important for role-aware sidechain sections
+        # where the active main lead is resting)
+        return np.zeros(len(arr), dtype=np.float32), dict(
+            threshold_db=-120.0, depth_db=depth_db, max_gr_db=0.0)
     level, hop = _frame_rms_db(key, sr, hop)
     if threshold_db is None:
         active = level[level > (level.max() - 30)]
@@ -616,6 +622,58 @@ def auto_comp_plan(score, stems, sr, cfg):
     return plan, notes
 
 
+def _track_role_at(track, beat):
+    """Role of a track at a beat, honouring role_map segments."""
+    rm = track.get('role_map')
+    if rm:
+        for r in rm:
+            a = float(r.get('start_beat', r.get('start', 0.0)))
+            b = float(r.get('end_beat', r.get('end', 1e9)))
+            if a <= beat < b:
+                return r.get('role') or 'support'
+        return rm[-1].get('role') or 'support'
+    return track.get('role') or 'support'
+
+
+def _role_segments(score, sr, frames):
+    """[(start_s, end_s, active_lead_indices)] from sections and role maps."""
+    dur = frames / sr
+    tracks = score.get('tracks', [])
+    import tempo as tempo_mod
+    tm = tempo_mod.TempoMap.from_score(score)
+    starts = {0.0}
+    for sec in score.get('sections') or []:
+        if sec.get('start_beat') is not None:
+            t0 = tm.time_for_start(float(sec['start_beat']))
+        else:
+            t0 = float(sec.get('start_s', 0.0))
+        if 0.05 < t0 < dur - 0.05:
+            starts.add(t0)
+    for t in tracks:
+        for r in t.get('role_map') or []:
+            for key in ('start_beat', 'end_beat', 'start', 'end'):
+                if r.get(key) is not None:
+                    t0 = tm.time_for_start(float(r[key]))
+                    if 0.05 < t0 < dur - 0.05:
+                        starts.add(t0)
+    merged = [0.0]
+    for b in sorted(starts):
+        if b - merged[-1] > 0.02:
+            merged.append(b)
+    if dur - merged[-1] > 0.02:
+        merged.append(dur)
+    else:
+        merged[-1] = dur
+    base_leads = _lead_indices(score)
+    segs = []
+    for a, b in zip(merged, merged[1:]):
+        mid = (a + b) / 2.0
+        beat = tm.beat(mid)
+        leads = [i for i, t in enumerate(tracks) if _track_role_at(t, beat) in LEAD_ROLES]
+        segs.append((a, b, leads or base_leads))
+    return segs
+
+
 def auto_sidechain(score, stems, sr, cfg):
     """Return list of ducking jobs {key:[indices], targets:[indices], ...}."""
     raw = cfg.get('sidechain', 'auto')
@@ -631,15 +689,30 @@ def auto_sidechain(score, stems, sr, cfg):
     jobs = []
     if isinstance(raw, dict):
         src = raw.get('source')
-        keys = [i for i, n in enumerate(names) if n == src] if isinstance(src, str) else [int(x) for x in (src or [])]
-        if not keys:
-            keys = idx_of(lambda i: True)  # handled below
+        follow = bool(raw.get('follow_roles'))
+        if isinstance(src, str) and src not in ('auto', 'leads'):
+            keys = [i for i, n in enumerate(names) if n == src]
+        elif isinstance(src, list):
+            keys = [i for i in range(len(tracks)) if names[i] in src or i in src]
+        else:
+            keys = []
         targets = raw.get('targets')
         if isinstance(targets, list) and targets and all(isinstance(t, int) for t in targets):
             tgt = [int(t) for t in targets]
         else:
             wanted = set(targets or [])
             tgt = [i for i in range(len(tracks)) if i not in keys and (not wanted or names[i] in wanted or roles[i] in wanted)]
+        if follow:
+            lead_pool = keys or _lead_indices(score)
+            if lead_pool and tgt:
+                jobs.append(dict(keys=lead_pool, targets=tgt, follow_roles=True,
+                                 restrict_keys=bool(keys),
+                                 depth_db=float(raw.get('depth_db', 1.8)),
+                                 attack_ms=float(raw.get('attack_ms', 8.0)),
+                                 release_ms=float(raw.get('release_ms', 140.0)),
+                                 range_db=float(raw.get('range_db', 8.0)),
+                                 reason='explicit role-aware sidechain'))
+            return jobs, [f'explicit role-aware sidechain from {[names[i] for i in lead_pool]} to {[names[i] for i in tgt]}']
         if keys and tgt:
             jobs.append(dict(keys=keys, targets=tgt, depth_db=float(raw.get('depth_db', 1.8)),
                              attack_ms=float(raw.get('attack_ms', 8.0)),
@@ -662,9 +735,12 @@ def auto_sidechain(score, stems, sr, cfg):
     if leads:
         tgt = idx_of(lambda i: roles[i] in ('harmony', 'background', 'rhythm') and i not in leads)
         if tgt:
+            dynamic = any(t.get('role_map') for t in tracks)
             jobs.append(dict(keys=leads, targets=tgt, depth_db=1.4, attack_ms=12.0, release_ms=180.0,
-                             range_db=8.0, reason='lead ducks beds'))
-            return jobs, [f'lead sidechain -> {[names[i] for i in tgt]}']
+                             range_db=8.0, reason='lead ducks beds', follow_roles=dynamic))
+            note = (f'role-aware lead sidechain -> {[names[i] for i in tgt]}' if dynamic
+                    else f'lead sidechain -> {[names[i] for i in tgt]}')
+            return jobs, [note]
     return [], ['no sidechain candidate']
 
 
@@ -753,6 +829,51 @@ def process(score, tracks_audio, sr=SR, cfg=None):
     # --- sidechain ducking
     applied_sc = []
     for job in sc_jobs:
+        if job.get('follow_roles'):
+            # dynamic orchestration: key each segment by the section's own main lead(s)
+            segs = _role_segments(score, sr, frames)
+            union, src_secs, max_gr = set(), [], 0.0
+            for a, b, seg_leads in segs:
+                ia, ib = max(0, int(round(a * sr))), min(frames, int(round(b * sr)))
+                if ib <= ia:
+                    continue
+                if job.get('restrict_keys'):
+                    keys = [k for k in job['keys'] if k in seg_leads]
+                else:
+                    keys = list(seg_leads)
+                keys = [k for k in keys if k not in job['targets']]
+                if not keys:
+                    continue
+                key = sum(stems[k][ia:ib] for k in keys)
+                curve, kinfo = sidechain_env(key, sr, depth_db=job['depth_db'],
+                                             attack_ms=job['attack_ms'],
+                                             release_ms=job['release_ms'],
+                                             range_db=job['range_db'])
+                gain = (10 ** (-curve[:ib - ia] / 20.0)).astype(np.float32)
+                # short edge ramps so segment joins are click-free
+                ramp = min(len(gain) // 2, int(0.02 * sr))
+                if ramp > 1:
+                    gain[:ramp] = np.linspace(1.0, gain[ramp], ramp, dtype=np.float32)
+                    gain[-ramp:] = np.linspace(gain[-ramp - 1], 1.0, ramp, dtype=np.float32)
+                for t in job['targets']:
+                    if t in keys:
+                        continue
+                    stems[t][ia:ib] = stems[t][ia:ib] * gain[:, None]
+                    per_track[t].setdefault('sidechain', []).append(dict(
+                        source=[names[k] for k in keys], depth_db=job['depth_db'],
+                        max_gr_db=kinfo['max_gr_db'], reason=job['reason']))
+                union.update(keys)
+                max_gr = max(max_gr, float(kinfo['max_gr_db']))
+                src_secs.append(dict(start_s=round(a, 2), end_s=round(b, 2),
+                                     source=[names[k] for k in keys],
+                                     max_gr_db=kinfo['max_gr_db']))
+            if src_secs:
+                applied_sc.append(dict(source=[names[k] for k in sorted(union)],
+                                       targets=[names[t] for t in job['targets']],
+                                       depth_db=job['depth_db'], max_gr_db=round(max_gr, 2),
+                                       follow_roles=True, sections=src_secs,
+                                       reason=job['reason']))
+            continue
         key = sum(stems[k] for k in job['keys'])
         curve, kinfo = sidechain_env(key, sr, depth_db=job['depth_db'], attack_ms=job['attack_ms'],
                                      release_ms=job['release_ms'], range_db=job['range_db'])

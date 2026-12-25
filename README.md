@@ -10,6 +10,16 @@ The engine was upgraded (v2) with a **tempo map**, **dynamic orchestration**,
 rounds). Legacy scores still render byte-identically through the original code
 path.
 
+**Evaluator v2.1 (2026-12-26)** fixes three issues found in independent
+verification: naturalness/dynamics are now **audio-only** (configuration flags
+cannot move the score; feature coverage is reported separately with weight 0),
+melody clarity is evaluated against each section's **actual main lead from
+`role_map`**, and section start times are **re-synced from the tempo map** after
+every tempo edit. It also adds role-aware sidechain, anti-gaming checks and
+multi-style/length validation. Old critic output reported 86.59; re-evaluated
+under v2.1 it is 81.77, and the new critic v2.1 output is 83.23. See
+[`EVALUATOR_FIX_REPORT.md`](EVALUATOR_FIX_REPORT.md).
+
 ## Quick start
 
 Use Python 3.12 with NumPy. The built-in synth needs no samples.
@@ -109,9 +119,12 @@ through the same map; the actual duration is computed automatically and
 `TempoMap.time(beat)` is the arrival time; `time_for_start(beat)` includes any
 hold at that beat (notes on the beat start after the fermata); `beat(time)` is
 the inverse; `duration(end_beat)` gives the exact end time; constant maps reduce
-to legacy timing. Modern compose builds section-aware maps from mood tempos
-(accel./rit./fermata) normalised to the requested `duration_s` (exact to a few
-ms). Modern performance/GM renderers and refine use the same map.
+to legacy timing. `tempo.sync_sections(score)` recomputes every section's
+`start_s` from `start_beat` after a tempo edit; the evaluator always derives
+section bounds from the tempo map and reports stale recorded times. Modern
+compose builds section-aware maps from mood tempos (accel./rit./fermata)
+normalised to the requested `duration_s` (exact to a few ms). Modern
+performance/GM renderers and refine use the same map.
 
 ### 2. Dynamic orchestration & roles — `compose.py`, `refine.py`
 
@@ -172,9 +185,10 @@ procedural hall impulse response — no external IR files.
 `mix` config controls a real spectral/ dynamics chain, not one global EQ:
 per-instrument/role high-pass and tone shaping, masking-aware cuts derived from
 the **actual stems** (lead vs accompaniment bands), optional dynamic EQ,
-sidechain compression (kick → bass/beds, or lead → beds; auto or explicit),
-bus compression, master EQ, stereo width, bass mono-ing, and a look-ahead
-limiter; plus pre-master gain staging. `mixing.py analyze` / `mix` CLI can
+sidechain compression (kick → bass/beds, or lead → beds; auto or explicit;
+**role-aware**: with `role_map`, the sidechain key follows the active main lead
+per section, and a silent key never ducks), bus compression, master EQ, stereo
+width, bass mono-ing, and a look-ahead limiter; plus pre-master gain staging. `mixing.py analyze` / `mix` CLI can
 inspect any stem folder. `render(..., mix_report=path)` writes a full report:
 EQ plans, compressor/limiter curves, masking before/after, sidechain jobs,
 master settings and gain staging. Stems are processed and carry the master
@@ -185,21 +199,49 @@ curves, so `sum(stems) == mix` (within PCM rounding).
 `music_critic.py` measures eight weighted heuristic dimensions: melody clarity
 20 %, harmony 15 %, orchestration balance 15 %, dynamics 15 %, timbre/performance
 naturalness 10 %, frequency conflict 10 %, structure & repetition 10 %,
-technical quality 5 %. It identifies concrete issues, changes only performance /
-mix / balance / expression / tempo-dynamics parameters (never notes), re-renders
-and keeps the best take, for at most **4 render/evaluate rounds** (early stop if
-no actions remain or two rounds fail to improve). Outputs: `music.wav`, stems,
-`score.json`, `mix-report.json`, `critic.json`, `critic-report.md`, `rounds/*.json`.
+technical quality 5 %. **Evaluator v2.1** semantics:
+
+- **Melody clarity 20 %**: evaluated against each section's **actual main lead**
+  from `role_map` (counter-melodies count as accompaniment where they are not
+  the lead); clarity/masking are measured in the lead's own spectral bands; the
+  evaluator also checks whether the declared lead is the dominant melodic track
+  (`lead_dominant`, `dominant_track`) and reports per-section clarity.
+- **Dynamics 15 %**: **audio-only** — section contrast, smoothness, 1 s micro
+  dynamics, 0.5 s local movement, crest factor. Expression/tempo/velocity
+  declarations are not scored.
+- **Naturalness 10 %**: **audio-only** — spectral balance, stereo image and
+  envelope/edge naturalness. `performance`/`acoustics`/`mix` configuration flags
+  never enter this score.
+- **Feature coverage** (`diagnostics.feature_coverage`): performance-model,
+  expression, dynamic-role, tempo-shaping, acoustics, mix-chain and score-craft
+  coverage, reported **separately with weight 0**; it is never part of the total.
+- **Sections & tempo**: bounds always follow the tempo map; stale recorded
+  `start_s` values are flagged (`diagnostics.timeline`) and re-synced in outputs.
+- **Anti-gaming**: `critic.json` records a shadow evaluation of the same audio
+  with `performance`/`acoustics`/`mix`/`room`/`humanize`/`expression`
+  declarations removed — the total must match while coverage drops — plus checks
+  that notes/events and roles/role_map/lead_intent are unchanged.
+
+The critic identifies concrete issues, changes only audio-affecting parameters
+(gains, section-local expression balance, tempo contour, EQ, dynamic EQ,
+sidechain, master, width, limiter, section-aware lead/counter/bed balance),
+re-renders and keeps the best take, for at most **4 render/evaluate rounds**
+(early stop if no actions remain or two rounds fail to improve). It never
+rewrites notes or role declarations. Outputs: `music.wav`, stems, `score.json`,
+`mix-report.json`, `critic.json`, `critic-report.md`, `rounds/*.json`.
 
 **These scores are heuristic technical indicators, not human aesthetic
 judgement.** They are useful for finding masking, balance, dynamics, spectral
 and hygiene problems and for A/B iteration; they cannot replace listening.
-Notes are never rewritten, so deep structural or harmonic problems can only be
-reported, not fixed automatically.
+Deep structural/harmonic problems can only be reported, not fixed automatically.
 
-See [`UPGRADE_REPORT.md`](UPGRADE_REPORT.md) for measured before/after data on
-an original 48 s test piece, tempo-map verification and legacy compatibility
-checks.
+Measured on an original 48 s test piece: v2.1 baseline 75.36 → critic 83.23
+(+7.87; dark-section lead clarity −3.68 → +3.77 dB); old critic output reported
+86.59 under the old evaluator but re-evaluates to 81.77 under v2.1 (stale
+sections by 1258 ms, dark lead −3.34 dB). See
+[`EVALUATOR_FIX_REPORT.md`](EVALUATOR_FIX_REPORT.md) and
+[`UPGRADE_REPORT.md`](UPGRADE_REPORT.md) for the v2 engine data, tempo-map
+verification and legacy compatibility checks.
 
 ## Score format
 
@@ -233,14 +275,16 @@ and byte-identical WAV output — verified against the previous release on
 ## Tests
 
 ```sh
-python3 -m unittest discover -s scripts/tests          # 63 engine tests, no samples required
+python3 -m unittest discover -s scripts/tests          # 73 engine tests, no samples required
 DSH_TEST_LIBRARIES=1 python3 -m unittest discover -s scripts/tests
 ```
 
 The suite covers the tempo map, acoustics/spatialisation, mixing DSP, modern
 performance (vibrato, portamento, pitch bend, breath, humanise, strum), dynamic
 roles/role_map/lead-conflict detection, legacy compatibility, the modern
-pipeline, the critic loop, and the original composer/sampler/performance tests.
+pipeline, the critic loop, evaluator v2.1 regressions (config decoupling,
+per-section lead sets, stale-section sync, anti-gaming, multi-style/length
+validation), and the original composer/sampler/performance tests.
 Sample-dependent tests skip automatically when the libraries are absent.
 
 The MIT license covers this repository's code and documentation. No sound banks,

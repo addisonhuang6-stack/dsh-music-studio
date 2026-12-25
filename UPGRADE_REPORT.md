@@ -1,3 +1,7 @@
+> **2026-12-26 评价器 v2.1 修正（重要）**：后续独立验证发现并已修复 3 个评价器问题——①自然度与配置标记耦合（同一音频仅改配置可差 52.9 分）；②主旋律清晰度未按 `role_map` 分段取实际主奏；③变速后段落 `start_s` 未同步（旧成品偏差 1258 ms）。同时补充了防刷分校验、角色感知侧链与多风格/长度验证。
+>
+> **修正后结论**：旧报 **86.59 对旧成品高估**——v2.1 重评为 **81.77**（且 dark 段主奏 clarity 实为 **−3.34 dB**、主奏不突出）；新 critic v2.1 成品为 **83.23**（基线 75.36，+7.87；防刷分校验通过；dark 提升到 +3.77 dB）。本文件中 §5–§6 的 86.59、80.94、81.54 等数字为 **v2.0 评价器历史结果**，保留供对照；最新数据、根因、测试与修复见 [`EVALUATOR_FIX_REPORT.md`](EVALUATOR_FIX_REPORT.md)。测试数更新为 skill **78** / repo **73**。
+
 # Music Engine v2 — 升级说明、测试结果与前后对比
 
 日期：2026-12-25
@@ -69,10 +73,10 @@
 
 | 测试集 | 命令 | 结果 |
 |---|---|---|
-| skill 全套（无采样） | `python3 -m unittest discover -s scripts/tests` | **68 tests OK**（3 skipped：真实采样/GM 依赖） |
-| skill 全套（有采样） | `DSH_TEST_LIBRARIES=1 python3 -m unittest discover -s scripts/tests` | **68 tests OK**（无 skip） |
-| 仓库全套（无采样） | `python3 -m unittest discover -s scripts/tests` | **63 tests OK**（3 skipped） |
-| 仓库全套（有采样） | `DSH_TEST_LIBRARIES=1 python3 -m unittest discover -s scripts/tests` | **63 tests OK**（无 skip） |
+| skill 全套（无采样） | `python3 -m unittest discover -s scripts/tests` | **78 tests OK**（3 skipped：真实采样/GM 依赖；v2.1 新增 `test_evaluator_v21`） |
+| skill 全套（有采样） | `DSH_TEST_LIBRARIES=1 python3 -m unittest discover -s scripts/tests` | **78 tests OK**（无 skip） |
+| 仓库全套（无采样） | `python3 -m unittest discover -s scripts/tests` | **73 tests OK**（3 skipped） |
+| 仓库全套（有采样） | `DSH_TEST_LIBRARIES=1 python3 -m unittest discover -s scripts/tests` | **73 tests OK**（无 skip） |
 
 新增覆盖：
 - `test_tempo`（7）：恒定/分段/线性/缓动、延长音到达与出发语义、反查、自动时长、负拍外推、分段、校验、JSON 安全。
@@ -87,7 +91,7 @@
 
 ---
 
-## 5. 原创测试曲与前后对比
+## 5. 原创测试曲与前后对比（v2.0 评价器历史结果；修正后的对比见 EVALUATOR_FIX_REPORT.md §4）
 
 - 测试曲：原创 48 s 三段 `dark → hopeful → epic`，seed `20261225`，乐器 violin/flute/oboe/horn/viola/cello/contrabass/harp/timpani，采样引擎 auto（VPO/VSCO/GM）。非任何既有作品；既有作品仅做只读兼容验证。
 - 评分为 `music_critic.evaluate`（启发式）；同一评价器比较 5 个版本：

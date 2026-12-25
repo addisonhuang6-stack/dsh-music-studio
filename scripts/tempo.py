@@ -271,6 +271,27 @@ def from_score(score):
     return TempoMap.from_score(score)
 
 
+
+def sync_sections(score, round_to=4):
+    """Recompute ``start_s`` for every section from its ``start_beat``.
+
+    Any edit to ``tempo_map``/``holds`` changes when beats occur in seconds;
+    section metadata must follow.  Sections without ``start_beat`` are left as
+    they are.  Returns the updated list and writes it back into ``score``.
+    """
+    secs = score.get('sections') or []
+    if not secs or not any('start_beat' in s for s in secs):
+        return secs
+    tm = TempoMap.from_score(score)
+    out = []
+    for s in secs:
+        item = dict(s)
+        if 'start_beat' in item and item['start_beat'] is not None:
+            item['start_s'] = round(tm.time_for_start(float(item['start_beat'])), round_to)
+        out.append(item)
+    score['sections'] = out
+    return out
+
 def score_end_beat(score):
     end = 0.0
     for tr in score.get("tracks", []):
