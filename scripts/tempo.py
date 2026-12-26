@@ -292,6 +292,59 @@ def sync_sections(score, round_to=4):
     score['sections'] = out
     return out
 
+
+def duration_report(score, actual_s=None, tm=None, end_beat=None, tolerance_s=0.02):
+    """Three-way duration check: user target, tempo-map length, actual WAV length.
+
+    * ``target_s``  — ``score['duration_s']`` (user's requested target; None if absent)
+    * ``tempo_s``   — ``TempoMap.duration(end_beat)`` (musical length from the tempo map)
+    * ``actual_s``  — measured WAV duration in seconds (None if not measured)
+
+    All pairwise deviations are reported in milliseconds.  ``ok`` is True when
+    the actual audio matches the target (target present) or the natural length
+    ``tempo_s + 0.2 s`` tail (target absent).  A target-52/actual-48 mismatch is
+    therefore reported explicitly instead of passing silently.
+    """
+    tm = tm or TempoMap.from_score(score)
+    end = score_end_beat(score) if end_beat is None else float(end_beat)
+    tempo_s = float(tm.duration(end))
+    raw_target = score.get('duration_s')
+    target_s = float(raw_target) if raw_target is not None else None
+    actual = float(actual_s) if actual_s is not None else None
+    expected = target_s if target_s is not None else tempo_s + 0.2
+    dev = {}
+    if target_s is not None:
+        dev['target_minus_tempo_ms'] = round((target_s - tempo_s) * 1000.0, 2)
+    if actual is not None:
+        dev['tempo_minus_actual_ms'] = round((tempo_s - actual) * 1000.0, 2)
+        dev['actual_minus_expected_ms'] = round((actual - expected) * 1000.0, 2)
+        if target_s is not None:
+            dev['target_minus_actual_ms'] = round((target_s - actual) * 1000.0, 2)
+    checks = dict(
+        target_present=target_s is not None,
+        actual_present=actual is not None,
+        target_matches_actual=(abs(actual - target_s) <= tolerance_s) if (target_s is not None and actual is not None) else None,
+        target_matches_tempo=(abs(target_s - tempo_s) <= tolerance_s) if target_s is not None else None,
+        tempo_matches_actual=(abs(tempo_s - actual) <= tolerance_s) if actual is not None else None,
+    )
+    ok = None
+    if actual is not None:
+        ok = bool(abs(actual - expected) <= max(tolerance_s, 0.05))
+    issues = []
+    if target_s is not None and actual is not None and abs(target_s - actual) > tolerance_s:
+        issues.append(f'target duration {target_s:.3f}s != actual WAV {actual:.3f}s '
+                      f'(target-actual {(target_s - actual) * 1000.0:+.0f} ms)')
+    if target_s is not None and abs(target_s - tempo_s) > tolerance_s:
+        issues.append(f'target duration {target_s:.3f}s != tempo-map duration {tempo_s:.3f}s '
+                      f'(target-tempo {(target_s - tempo_s) * 1000.0:+.0f} ms)')
+    if actual is not None and target_s is None and abs(actual - (tempo_s + 0.2)) > 0.05:
+        issues.append(f'actual WAV {actual:.3f}s != tempo-map {tempo_s:.3f}s + 0.2s tail')
+    return dict(target_s=(round(target_s, 4) if target_s is not None else None),
+                tempo_s=round(tempo_s, 4), actual_s=(round(actual, 4) if actual is not None else None),
+                expected_actual_s=round(float(expected), 4),
+                end_beat=round(end, 3), tolerance_s=tolerance_s,
+                deviations_ms=dev, checks=checks, ok=ok, issues=issues)
+
 def score_end_beat(score):
     end = 0.0
     for tr in score.get("tracks", []):

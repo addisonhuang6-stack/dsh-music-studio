@@ -11,6 +11,7 @@ import numpy as np
 import sampler
 import performance
 import tempo
+import tracks as trackmod
 import acoustics
 import mixing
 
@@ -157,7 +158,9 @@ def render_modern(score, out, stems=False, mix_report=None):
     if 'duration_s' in score:
         frames = round(float(score['duration_s']) * RATE)
         if not 1 <= frames <= 600 * RATE or frames > full:
-            raise ValueError('Score must cover the target duration')
+            raise ValueError(
+                f'Score must cover the target duration: target {float(score["duration_s"]):.3f}s, '
+                f'tempo-map {total_s:.3f}s (+0.2s tail = {full / RATE:.3f}s available)')
     concert = score.get('concert', False)
     timing = score.get('humanize', .65)
     if not 0 <= timing <= 1:
@@ -245,10 +248,16 @@ def render_modern(score, out, stems=False, mix_report=None):
         for i, (tr, audio) in enumerate(zip(tracks, stems_audio)):
             save(out.with_suffix(f'.{i+1}-{tr["instrument"]}.wav'), audio)
     if mix_report:
+        tids = trackmod.track_ids(score)
+        # three-way duration report: user target, tempo-map length, actual WAV length
+        duration = tempo.duration_report(score, actual_s=frames / RATE, tm=tm, end_beat=end_beat)
         report = dict(
             duration_s=round(frames / RATE, 4), bpm=score.get('bpm'),
+            duration=duration,
+            track_ids=tids,
             tempo=tm.summary(), engines=[s[0] for s in sources],
-            tracks=[dict(index=i + 1, instrument=tr['instrument'], engine=sources[i][0],
+            tracks=[dict(index=i + 1, track_index=i + 1, track_id=tids[i],
+                         instrument=tr['instrument'], engine=sources[i][0],
                          role=tr.get('role'), gain=tr.get('gain', .7),
                          program=tr.get('program'), **infos[i]) for i, tr in enumerate(tracks)],
             acoustics=acoustics.stage_report(score, ac_cfg) if ac_cfg is not None else None,

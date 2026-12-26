@@ -23,6 +23,8 @@ import wave
 import numpy as np
 
 from ensemble import render, RATE, uses_modern
+import tempo as tempo_mod
+import tracks as trackmod
 
 # Conservative sounding ranges for this arranger. Warnings, not physical limits.
 RANGES = dict(violin=(55,100), viola=(48,86), cello=(36,79), contrabass=(28,67),
@@ -160,6 +162,9 @@ def lead_conflicts(score):
     as competition.
     """
     end = _score_end(score)
+    tids = trackmod.track_ids(score)
+    names = [t.get('instrument') for t in score.get('tracks', [])]
+    lead_labels = [f"{n}[{tid}]" for n, tid in zip(names, tids)]
     leads = []
     for i, tr in enumerate(score.get('tracks', [])):
         spans = [(s, e, r) for s, e, r in role_spans(tr, end) if r in LEAD_ROLES]
@@ -205,7 +210,9 @@ def lead_conflicts(score):
                     else:
                         inferred = 'competition'
                     entry = dict(tracks=[ta['instrument'], tb['instrument']],
+                                 track_ids=[tids[ia], tids[ib]],
                                  track_index=[ia + 1, ib + 1],
+                                 labels=[lead_labels[ia], lead_labels[ib]],
                                  start_beat=round(ov0, 2), end_beat=round(ov1, 2),
                                  overlap_beats=round(ov1 - ov0, 2), pitch_match=round(pitch_match, 2),
                                  alternation=round(alternation, 2), inferred=inferred)
@@ -217,7 +224,8 @@ def lead_conflicts(score):
                     else:
                         entry['declared'] = False
                         conflicts.append(entry)
-    msg = [f"main melody competition: {c['tracks'][0]} & {c['tracks'][1]} overlap "
+    msg = [f"main melody competition: {c['labels'][0]} & {c['labels'][1]} (tracks "
+           f"#{c['track_index'][0]}, #{c['track_index'][1]}) overlap "
            f"{c['overlap_beats']} beats (undeclared; inferred {c['inferred']}; "
            f"declare lead_intent or allow_lead_overlap)" for c in conflicts]
     return dict(conflicts=conflicts, allowed=allowed, messages=msg)
@@ -226,8 +234,10 @@ def lead_conflicts(score):
 # --------------------------------------------------------------------------- audit / measure
 def audit(score):
     warnings = []
+    tids = trackmod.track_ids(score)
     for i, tr in enumerate(score.get('tracks', []), 1):
         name = tr['instrument']
+        label = f"{name}[{tids[i - 1]}]"
         low, high = RANGES.get(name, (0, 127))
         outside = set()
         overlaps = 0
@@ -240,24 +250,24 @@ def audit(score):
                     overlaps += 1
                 last[key] = start + duration
         if outside:
-            warnings.append(f'{i} {name}: check register {sorted(outside)}')
+            warnings.append(f'{i} {label}: check register {sorted(outside)}')
         if overlaps:
-            warnings.append(f'{i} {name}: {overlaps} overlapping repeated notes')
+            warnings.append(f'{i} {label}: {overlaps} overlapping repeated notes')
         role = tr.get('role')
         if role is not None and role not in ALL_ROLES:
-            warnings.append(f"{i} {name}: unknown role {role!r}")
+            warnings.append(f"{i} {label}: unknown role {role!r}")
         if tr.get('role_map'):
             try:
                 rmap = normalize_role_map(tr)
                 for a, b in zip(rmap, rmap[1:]):
                     if b['start_beat'] < a['end_beat'] - 1e-9:
-                        warnings.append(f'{i} {name}: role_map segments overlap')
+                        warnings.append(f'{i} {label}: role_map segments overlap')
                         break
                 for r in rmap:
                     if r['role'] not in ALL_ROLES:
-                        warnings.append(f"{i} {name}: unknown role_map role {r['role']!r}")
+                        warnings.append(f"{i} {label}: unknown role_map role {r['role']!r}")
             except Exception as exc:  # noqa: BLE001 - report as warning
-                warnings.append(f'{i} {name}: bad role_map ({exc})')
+                warnings.append(f'{i} {label}: bad role_map ({exc})')
     try:
         if any(k in score for k in ('tempo_map', 'holds')):
             import tempo as tempo_mod
@@ -315,7 +325,10 @@ def measure(path, sections=()):
 def readings(folder, score):
     mix = measure(folder / 'music.wav', score.get('sections', []))
     if 'duration_s' in score and round(mix['seconds'] * RATE) != round(score['duration_s'] * RATE):
-        raise ValueError('Incorrect output duration')
+        dr = tempo_mod.duration_report(score, actual_s=mix['seconds'])
+        raise ValueError('Incorrect output duration: '
+                         f"target {dr['target_s']}s, tempo-map {dr['tempo_s']}s, "
+                         f"WAV {dr['actual_s']}s, deviations {dr['deviations_ms']}")
     parts = []
     for i, tr in enumerate(score['tracks'], 1):
         name = tr['instrument']
@@ -532,7 +545,8 @@ def apply_role_automation(score):
             else:
                 dedup.append(p)
         tr['expression'] = dedup
-        report.append(dict(track=i, instrument=tr['instrument'], base_role=base,
+        report.append(dict(track=i, track_id=trackmod.track_ids(score)[i - 1],
+                           track_index=i, instrument=tr['instrument'], base_role=base,
                            base_offset_db=round(base_off, 2),
                            segments=[dict(start_beat=s, end_beat=e, role=role,
                                           relative_db=round(offsets.get(role, base_off) - base_off, 2))
@@ -548,7 +562,8 @@ def refine(source, out):
     if out.exists():
         raise FileExistsError(out)
     modern = uses_modern(score)
-    import tempo as tempo_mod
+    if modern:
+        trackmod.ensure_track_ids(score)
     tm = tempo_mod.TempoMap.from_score(score)
     if modern:
         secs = score.get('sections')
@@ -593,8 +608,15 @@ def refine(source, out):
             seg_after = role_segment_readings(out, score, tm)
             for i, segs in seg_after.items():
                 report['role_sections'][f"{i}-{score['tracks'][i-1]['instrument']}"] = [
-                    dict(role=s['role'], start_s=s['start_s'], end_s=s['end_s'], dbfs=s['dbfs']) for s in segs]
+                    dict(role=s['role'], start_s=s['start_s'], end_s=s['end_s'], dbfs=s['dbfs'],
+                         track_id=trackmod.track_ids(score)[i - 1], track_index=i) for s in segs]
         report['tempo'] = tm.summary()
+        report['duration'] = tempo_mod.duration_report(score, actual_s=report['after']['mix']['seconds'], tm=tm)
+        if not report['duration']['ok']:
+            raise ValueError(f"Duration mismatch: target {report['duration']['target_s']}s, "
+                             f"tempo-map {report['duration']['tempo_s']}s, "
+                             f"WAV {report['duration']['actual_s']}s, "
+                             f"deviations {report['duration']['deviations_ms']}")
         if mix_rep_path and mix_rep_path.exists():
             mr = json.loads(mix_rep_path.read_text())
             report['mix'] = dict(masking_before=mr['mix']['masking_before']['masking_index'],

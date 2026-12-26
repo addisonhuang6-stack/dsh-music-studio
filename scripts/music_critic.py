@@ -23,6 +23,7 @@ import acoustics
 import mixing
 import performance as perf_mod
 import tempo as tempo_mod
+import tracks as trackmod
 from ensemble import render, VOICES, DRUMS, uses_modern
 from refine import (RANGES, ROLE_RELATIVE_DB, LEAD_ROLES, audit, assign_roles, base_role,
                     dynamic_roles, normalize_role_map, role_offsets, role_spans,
@@ -30,6 +31,7 @@ from refine import (RANGES, ROLE_RELATIVE_DB, LEAD_ROLES, audit, assign_roles, b
 
 SR = 44100
 EVALUATOR_VERSION = '2.1'
+ENGINE_VERSION = '2.2'
 WEIGHTS = dict(melody_clarity=0.20, harmony=0.15, orchestration=0.15, dynamics=0.15,
                naturalness=0.10, frequency_conflict=0.10, structure=0.10, technical=0.05)
 ROLE_REL_LEGACY = dict(lead=0.0, support=-6.0, pulse=-7.0, bass=-5.0, accent=-4.0)
@@ -161,6 +163,7 @@ def _metric_melody(score, mix, stems, names, roles, tm, bounds, section_meta):
     lead's own spectral bands determine the comparison.
     """
     tracks = score.get('tracks', [])
+    tids = trackmod.track_ids(score)
     seg_bounds = _melody_bounds(score, bounds, tm)
     seg_rows = []
     for a, b in zip(seg_bounds, seg_bounds[1:]):
@@ -182,7 +185,7 @@ def _metric_melody(score, mix, stems, names, roles, tm, bounds, section_meta):
         if not lead_idx:
             continue
         sliced = [s[ia:ib] for s in stems]
-        mk = mixing.detect_masking(sliced, SR, roles_seg, names, lead_idx)
+        mk = mixing.detect_masking(sliced, SR, roles_seg, names, lead_idx, tids=tids)
         lead_audio = sum((sliced[i] for i in lead_idx), np.zeros((ib - ia, 2), dtype=np.float32))
         lead_active = _active_db(lead_audio)
         mix_active = _active_db(mix[ia:ib])
@@ -190,19 +193,21 @@ def _metric_melody(score, mix, stems, names, roles, tm, bounds, section_meta):
         # audio check: is a declared lead actually the dominant melodic track?
         pitched = [i for i, t in enumerate(tracks)
                    if t['instrument'] not in PERC and roles_seg[i] not in ('bass',)]
-        dom_track, lead_dom, lead_rank = None, True, 0
+        dom_idx, lead_dom, lead_rank = None, True, 0
         if pitched:
             act = {i: _active_db(sliced[i]) for i in pitched}
             order = sorted(pitched, key=lambda i: act[i], reverse=True)
-            dom_track = names[order[0]]
+            dom_idx = order[0]
             ranks = [order.index(i) + 1 for i in lead_idx if i in act]
             lead_rank = min(ranks) if ranks else 0
             lead_max = max((act[i] for i in lead_idx if i in act), default=-120.0)
-            lead_dom = bool(dom_track in [names[i] for i in lead_idx] or lead_max >= act[order[0]] - 1.0)
+            # identity by track index/dominance, never by instrument name:
+            # a different violin that is louder must NOT count as the declared lead
+            lead_dom = bool(dom_idx in lead_idx or lead_max >= act[dom_idx] - 1.0)
         seg_rows.append(dict(a=a, b=b, clarity=mk['clarity_db'], masking=mk['masking_index'],
                              rel=rel, lead_active=lead_active, mix_active=mix_active,
                              leads=lead_idx, roles=roles_seg, fallback=fallback,
-                             dom_track=dom_track, lead_dom=lead_dom, lead_rank=lead_rank,
+                             dom_idx=dom_idx, lead_dom=lead_dom, lead_rank=lead_rank,
                              bands=mk.get('bands', []), conflicts=mk.get('conflicts', [])))
     if not seg_rows:
         return dict(score=40.0, clarity_db=0.0, min_section_clarity_db=0.0, masking_index=1.0,
@@ -228,17 +233,22 @@ def _metric_melody(score, mix, stems, names, roles, tm, bounds, section_meta):
         meta = section_meta[k] if k < len(section_meta) else {}
         doms = {}
         for r in rows:
-            if r['dom_track']:
-                doms[r['dom_track']] = doms.get(r['dom_track'], 0.0) + (r['b'] - r['a'])
-        dom = max(doms, key=doms.get) if doms else None
+            if r['dom_idx'] is not None:
+                doms[r['dom_idx']] = doms.get(r['dom_idx'], 0.0) + (r['b'] - r['a'])
+        dom_idx = max(doms, key=doms.get) if doms else None
         sections.append(dict(
             index=k, name=meta.get('name', f'S{k+1}'), start_s=round(sa, 4), end_s=round(sb, 4),
-            start_beat=meta.get('start_beat'), lead_tracks=[names[i] for i in leads],
+            start_beat=meta.get('start_beat'),
+            lead_tracks=[names[i] for i in leads],
+            lead_track_ids=[tids[i] for i in leads],
+            lead_indices=[i + 1 for i in leads],
             clarity_db=round(wavg('clarity'), 2), masking_index=round(wavg('masking'), 4),
             lead_vs_mix_db=round(wavg('rel'), 2),
             lead_dominant=all(r['lead_dom'] for r in rows),
             lead_rank=min((r['lead_rank'] for r in rows if r['lead_rank']), default=0),
-            dominant_track=dom,
+            dominant_track=(names[dom_idx] if dom_idx is not None else None),
+            dominant_track_id=(tids[dom_idx] if dom_idx is not None else None),
+            dominant_index=(dom_idx + 1 if dom_idx is not None else None),
             fallback=any(r['fallback'] for r in rows)))
     dur = sum(r['b'] - r['a'] for r in seg_rows)
 
@@ -286,7 +296,9 @@ def _metric_melody(score, mix, stems, names, roles, tm, bounds, section_meta):
     return dict(score=round(float(score), 1), clarity_db=round(float(clarity), 2),
                 min_section_clarity_db=round(min(s['clarity_db'] for s in sections), 2) if sections else 0.0,
                 masking_index=round(float(mask), 4), lead_vs_mix_db=round(float(rel), 2),
-                lead_tracks=[names[i] for i in lead_union], sections=sections,
+                lead_tracks=[names[i] for i in lead_union],
+                lead_track_ids=[tids[i] for i in lead_union],
+                lead_indices=[i + 1 for i in lead_union], sections=sections,
                 conflicts=confl_sorted,
                 worst_bands=[dict(band=f"{b['lo']}-{b['hi']}Hz", masking=b['masking'],
                                   culprits=[c['track'] for c in b.get('culprits', [])[:2]])
@@ -381,8 +393,10 @@ def _metric_harmony(score, end_beat):
 
 def _metric_orchestration(score, mix, stems, names, roles, tm):
     tracks = score.get('tracks', [])
+    tids = trackmod.track_ids(score)
     offsets = role_offsets(score) if dynamic_roles(score) else None
-    levels = [_active_db(s) for s in stems]
+    stems_available = len(stems) == len(tracks)
+    levels = [_active_db(s) for s in stems] if stems_available else []
     # effective role for the track (most prominent role)
     eff_roles = []
     for i, tr in enumerate(tracks):
@@ -391,13 +405,19 @@ def _metric_orchestration(score, mix, stems, names, roles, tm):
         else:
             eff_roles.append(tr.get('role') or 'support')
     leads = [i for i, r in enumerate(eff_roles) if r in LEAD_ROLES]
-    lead_ref = float(np.mean([levels[i] for i in leads])) if leads else max(levels) if levels else -60.0
+    lead_levels = [levels[i] for i in leads if i < len(levels)]
+    lead_ref = (float(np.mean(lead_levels)) if lead_levels
+                else (max(levels) if levels else -60.0))
     rel_table = ROLE_RELATIVE_DB if dynamic_roles(score) else ROLE_REL_LEGACY
     weights = dict(main_lead=1.0, lead=1.0, counter_melody=.9, bass=1.0, harmony=.8,
                    background=.7, rhythm=.75, accent=.55, support=.75, pulse=.75)
     devs, wsum, wdev, wdev_ex = [], 0.0, 0.0, 0.0
     audible = 0
-    for i, (tr, lv, role) in enumerate(zip(tracks, levels, eff_roles)):
+    for i, tr in enumerate(tracks):
+        if i >= len(levels):
+            continue
+        lv = levels[i]
+        role = eff_roles[i]
         if lv < -70 or tr.get('gain', .7) == 0:
             continue
         audible += 1
@@ -408,13 +428,15 @@ def _metric_orchestration(score, mix, stems, names, roles, tm):
         wsum += w
         wdev += w * abs(dev)
         wdev_ex += w * max(0.0, abs(dev) - 2.0)   # role targets are initial values; +/-2 dB is in tolerance
-        devs.append(dict(track=i + 1, instrument=tr['instrument'], role=role,
+        devs.append(dict(track=i + 1, track_index=i + 1, track_id=tids[i],
+                         instrument=tr['instrument'], role=role,
                          actual_dbfs=round(lv, 2), expected_dbfs=round(expected, 2),
                          deviation_db=round(dev, 2),
                          excess_db=round(max(0.0, abs(dev) - 2.0), 2)))
     mad = wdev / max(1e-9, wsum)
     mad_ex = wdev_ex / max(1e-9, wsum)
-    dev_score = 100 * math.exp(-mad_ex / 3.2)
+    # if stems are absent the per-track balance cannot be measured; use a neutral 50
+    dev_score = 100 * math.exp(-mad_ex / 3.2) if wsum > 0 else 50.0
     # low-end support (30-250 Hz energy share; orchestral mixes usually carry 10-40%)
     low_share = _band_share(mix, 30, 250)
     if 0.10 <= low_share <= 0.40:
@@ -432,7 +454,8 @@ def _metric_orchestration(score, mix, stems, names, roles, tm):
         stereo_score -= (0.15 - corr) * 200
     stereo_score = float(np.clip(stereo_score, 0, 100))
     score = 0.6 * dev_score + 0.15 * low_score + 0.25 * stereo_score
-    return dict(score=round(float(score), 1), lead_ref_dbfs=round(lead_ref, 2),
+    return dict(score=round(float(score), 1), stems_available=bool(stems_available),
+                lead_ref_dbfs=(round(lead_ref, 2) if stems_available else None),
                 mean_abs_deviation_db=round(mad, 2), mean_excess_deviation_db=round(mad_ex, 2),
                 deviations=devs,
                 low_end_share=round(low_share, 3), lr_balance_db=round(lr, 2),
@@ -655,8 +678,9 @@ def _metric_frequency(score, mix, masks, stems):
                          harsh=round(harsh_score, 1)))
 
 
-def _bar_signatures(tracks):
-    """Per-bar event signatures for repetition analysis."""
+def _bar_signatures(tracks, tids=None):
+    """Per-bar event signatures for repetition analysis (identity = track id)."""
+    tids = tids or [f'track-{i + 1}' for i in range(len(tracks))]
     end = 0.0
     for t in tracks:
         for e in t['events']:
@@ -670,7 +694,7 @@ def _bar_signatures(tracks):
                 s = e[0]
                 if b * 4 - 1e-9 <= s < (b + 1) * 4 - 1e-9:
                     p = e[2] if isinstance(e[2], list) else [e[2]]
-                    items.append((t['instrument'], round(s - b * 4, 2), tuple(sorted(p))))
+                    items.append((tids[ti], round(s - b * 4, 2), tuple(sorted(p))))
         sigs.append(tuple(sorted(items)))
     return sigs
 
@@ -727,7 +751,7 @@ def _metric_structure(score, mix, bounds, tracks, duration, masks, tm=None):
     else:
         novelty, contrast = 0.0, 60.0
     # structural signatures from the score
-    sigs = _bar_signatures(tracks)
+    sigs = _bar_signatures(tracks, trackmod.track_ids(score))
     total = len(sigs)
     dup = 0
     if total > 1:
@@ -773,12 +797,22 @@ def _metric_structure(score, mix, bounds, tracks, duration, masks, tm=None):
                          form=round(form, 1)))
 
 
-def _metric_technical(score, mix, stems, folder, duration, warnings):
+def _dc_channels(mix):
+    """DC offset per channel: max absolute channel mean + independent L/R means."""
+    if len(mix) == 0:
+        return 0.0, 0.0, 0.0
+    means = np.mean(mix, axis=0) if mix.ndim == 2 else np.array([float(np.mean(mix))])
+    left = float(means[0])
+    right = float(means[1]) if len(means) > 1 else left
+    return max(abs(left), abs(right)), left, right
+
+
+def _metric_technical(score, mix, stems, folder, duration, warnings, duration_info=None):
     peak = float(np.max(np.abs(mix))) if len(mix) else 0.0
     rms = _rms(mix)
     active = _active_db(mix)
     crest = _db(peak) - _db(rms)
-    dc = float(np.mean(mix, axis=0).max()) if len(mix) else 0.0
+    dc, dc_left, dc_right = _dc_channels(mix)
     clipped = int(np.sum(np.abs(mix) >= 0.999)) if len(mix) else 0
     secs = len(mix) / SR
     # stems consistency
@@ -807,12 +841,26 @@ def _metric_technical(score, mix, stems, folder, duration, warnings):
     if peak < 0.25:
         score -= 30
         issues.append('very low peak')
-    if abs(dc) > 0.002:
+    if dc > 0.002:
         score -= 10
-        issues.append('DC offset')
-    if abs(secs - duration) > 0.02:
-        score -= 30
-        issues.append('duration mismatch')
+        issues.append(f'DC offset: L {dc_left:+.5f}, R {dc_right:+.5f} (max |mean| {dc:.5f})')
+    duration_ok = True
+    if duration_info:
+        target = duration_info.get('target_s')
+        actual = duration_info.get('actual_s')
+        tempo_s = duration_info.get('tempo_s')
+        if target is not None and actual is not None and not duration_info['checks'].get('target_matches_actual', True):
+            score -= 25
+            duration_ok = False
+            issues.append('duration mismatch: ' + '; '.join(duration_info.get('issues', [])))
+        elif target is None and actual is not None and not duration_info.get('ok', True):
+            score -= 10
+            duration_ok = False
+            issues.append('duration mismatch: ' + '; '.join(duration_info.get('issues', [])))
+        elif target is not None and tempo_s is not None and not duration_info['checks'].get('target_matches_tempo', True):
+            # target vs natural tempo-map length differs (e.g. intentional trim/pad): report, no penalty
+            issues.append(f'target {target}s vs tempo-map {tempo_s}s: '
+                          f'{(target - tempo_s) * 1000:+.0f} ms (reported; actual follows target)')
     if warnings:
         score -= min(20, 5 * len(warnings))
         issues.append(f'{len(warnings)} audit warnings')
@@ -832,8 +880,13 @@ def _metric_technical(score, mix, stems, folder, duration, warnings):
     score = float(np.clip(score, 0, 100))
     return dict(score=round(score, 1), peak=round(peak, 4), peak_dbfs=round(_db(peak), 2),
                 rms_dbfs=round(_db(rms), 2), active_dbfs=round(active, 2),
-                crest_db=round(crest, 2), clipped_samples=clipped, dc=round(dc, 5),
-                duration_s=round(secs, 3), stem_sum_max_diff_lsb=round(stem_diff, 2) if stem_diff is not None else None,
+                crest_db=round(crest, 2), clipped_samples=clipped,
+                dc=round(dc, 6), dc_left=round(dc_left, 6), dc_right=round(dc_right, 6),
+                dc_channels=dict(left=round(dc_left, 6), right=round(dc_right, 6),
+                                 max_abs_mean=round(dc, 6)),
+                duration_s=round(secs, 3),
+                duration=duration_info, duration_ok=bool(duration_ok),
+                stem_sum_max_diff_lsb=round(stem_diff, 2) if stem_diff is not None else None,
                 limiter_max_gr_db=lim.get('max_gr_db') if lim else None,
                 audit_warnings=warnings, issues=issues)
 
@@ -966,14 +1019,17 @@ def _metric_feature_coverage(score, tracks):
 
 
 def evaluate(score, folder, tm=None, warnings=None):
-    """Evaluate a rendered score folder under the v2.1 evaluator.
+    """Evaluate a rendered score folder under Engine v2.2 / evaluator v2.1+.
 
-    Period-independent: melody clarity uses each section's actual main lead from
-    ``role_map``; dynamics and naturalness are audio-only; section bounds follow
-    the tempo map; configuration coverage is reported separately (weight 0).
+    Identity is by unique track_id / 1-based index (never instrument name):
+    melody clarity uses each section's actual main lead from ``role_map``;
+    dynamics and naturalness are audio-only; section bounds follow the tempo map;
+    three-way duration (target vs tempo-map vs WAV) and per-channel DC offset are
+    reported; configuration coverage is reported separately (weight 0).
     """
     folder = Path(folder)
     tracks = score.get('tracks', [])
+    tids = trackmod.track_ids(score)
     names = [t['instrument'] for t in tracks]
     roles = [t.get('role') or 'support' for t in tracks]
     tm = tm or tempo_mod.TempoMap.from_score(score)
@@ -990,6 +1046,7 @@ def evaluate(score, folder, tm=None, warnings=None):
     duration = frames / SR
     bounds, section_meta, timeline = _section_info(score, duration, tm)
     end_beat = max((e[0] + e[1] for t in tracks for e in t['events']), default=0.0)
+    duration_info = tempo_mod.duration_report(score, actual_s=duration, tm=tm, end_beat=end_beat)
     if warnings is None:
         warnings = audit(score)
     melody = _metric_melody(score, mix, stems, names, roles, tm, bounds, section_meta)
@@ -1001,7 +1058,8 @@ def evaluate(score, folder, tm=None, warnings=None):
         naturalness=_metric_naturalness(score, mix, duration),
         frequency_conflict=_metric_frequency(score, mix, melody, stems),
         structure=_metric_structure(score, mix, bounds, tracks, duration, melody, tm),
-        technical=_metric_technical(score, mix, stems, folder, duration, warnings),
+        technical=_metric_technical(score, mix, stems, folder, duration, warnings,
+                                    duration_info=duration_info),
     )
     coverage = _metric_feature_coverage(score, tracks)
     subs = {k: v['score'] for k, v in metrics.items()}
@@ -1017,10 +1075,12 @@ def evaluate(score, folder, tm=None, warnings=None):
     for sec in melody.get('sections', []):
         if sec['clarity_db'] < 3.0 or not sec['lead_dominant']:
             sev = 3 if (sec['clarity_db'] < -1.0 or (not sec['lead_dominant'] and sec['clarity_db'] < 1.0)) else 2
-            msg = (f"段落 {sec['name']}（{sec['start_s']}–{sec['end_s']}s，主奏 {'+'.join(sec['lead_tracks'])}）"
+            lead_labels = [f"{n}[{tid}]" for n, tid in zip(sec['lead_tracks'], sec.get('lead_track_ids', sec['lead_tracks']))]
+            msg = (f"段落 {sec['name']}（{sec['start_s']}–{sec['end_s']}s，主奏 {'+'.join(lead_labels)}）"
                    f"clarity {sec['clarity_db']} dB，masking {sec['masking_index']}")
             if not sec['lead_dominant']:
-                msg += f"；声学上最突出的旋律声部为 {sec['dominant_track']}"
+                dom_label = f"{sec['dominant_track']}[{sec.get('dominant_track_id', '?')}]"
+                msg += f"；声学上最突出的旋律声部为 {dom_label}"
             issues.append(dict(area='melody_clarity', severity=sev, score=subs['melody_clarity'],
                                message=msg, section=sec['name']))
     if timeline['stale']:
@@ -1031,9 +1091,15 @@ def evaluate(score, folder, tm=None, warnings=None):
             issues.append(dict(area=k, severity=2, score=subs[k], message=extra))
     issues.sort(key=lambda x: (-x['severity'], x['score']))
     diagnostics = dict(
+        engine_version=ENGINE_VERSION,
         evaluator_version=EVALUATOR_VERSION,
         feature_coverage=coverage,
         timeline=timeline,
+        duration=duration_info,
+        track_ids=tids,
+        dc_channels=dict(left=metrics['technical'].get('dc_left'),
+                         right=metrics['technical'].get('dc_right'),
+                         max_abs_mean=metrics['technical'].get('dc')),
         score_basis=dict(
             melody_clarity='audio stems + per-section actual main-lead set (role_map / role)',
             harmony='score events', orchestration='audio stems + role targets',
@@ -1042,7 +1108,8 @@ def evaluate(score, folder, tm=None, warnings=None):
             structure='audio section features + score event signatures',
             technical='audio + score audit',
             excluded_from_total='performance/acoustics/mix config flags, expression/tempo/velocity declarations and feature_coverage'),
-        note='naturalness and dynamics are audio-only; configuration coverage is reported separately with weight 0 and never enters the total')
+        note='naturalness and dynamics are audio-only; identity is by track_id/index; duration is target/tempo/WAV; '
+             'DC offset is max(|L mean|, |R mean|); configuration coverage is reported separately with weight 0 and never enters the total')
     return dict(total=round(float(total), 2), subscores=subs, metrics=metrics,
                 issues=issues, weights=dict(WEIGHTS), duration_s=round(duration, 3),
                 diagnostics=diagnostics,
@@ -1050,14 +1117,18 @@ def evaluate(score, folder, tm=None, warnings=None):
                                start_beat=s['start_beat'], recorded_start_s=s['recorded_start_s'],
                                error_ms=s['error_ms']) for s in section_meta],
                 note=('heuristic technical indicators, not a human aesthetic judgement; '
-                      'dynamics/naturalness are audio-derived; role_map lead sets are evaluated per section; '
+                      'engine v2.2: lead identity by track_id/1-based index; per-section role_map lead sets; '
+                      'dynamics/naturalness audio-only; three-way duration report; max-abs per-channel DC; '
                       'feature/config coverage is reported separately (weight 0) and excluded from the total'))
 
 
 def _issue_message(k, m):
     if k == 'melody_clarity':
         secs = m.get('sections', [])
-        per = '; '.join(f"{s['name']} {s['clarity_db']:+.2f} dB" for s in secs)
+        def _lab(s):
+            ids = s.get('lead_track_ids') or s.get('lead_tracks', [])
+            return '+'.join(f"{n}[{tid}]" for n, tid in zip(s.get('lead_tracks', []), ids))
+        per = '; '.join(f"{s['name']}({_lab(s)}) {s['clarity_db']:+.2f} dB" for s in secs)
         return (f"主旋律清晰度偏低：整体 clarity {m.get('clarity_db')} dB, masking {m.get('masking_index')}, "
                 f"lead-vs-mix {m.get('lead_vs_mix_db')} dB；分段: {per}")
     if k == 'harmony':
@@ -1158,6 +1229,7 @@ def suggest_actions(report, score, strength=1.0):
     tech = m['technical']
     actions = []
     tracks = score.get('tracks', [])
+    tids = trackmod.track_ids(score)
     names = [t['instrument'] for t in tracks]
     roles = [(base_role(t, score) if t.get('role_map') else (t.get('role') or 'support'))
              for t in tracks]
@@ -1196,21 +1268,25 @@ def suggest_actions(report, score, strength=1.0):
             leads = [i for i, r in enumerate(act_roles) if r in LEAD_ROLES]
             counters = [i for i, r in enumerate(act_roles) if r == 'counter_melody']
             dom_idx = None
-            if not s['lead_dominant'] and s.get('dominant_track') in names:
-                dom_idx = names.index(s['dominant_track'])
+            if not s['lead_dominant'] and s.get('dominant_index'):
+                dom_idx = int(s['dominant_index']) - 1
+                if not 0 <= dom_idx < len(tracks):
+                    dom_idx = None
             severe = bool(not s['lead_dominant'] or s['clarity_db'] < 0.0 or s['masking_index'] > 0.48)
             boost = round(min(1.25, (0.55 + max(0.0, 1.6 - s['clarity_db']) * 0.3) * strength), 2)
             for i in leads:
-                items.append(dict(track=i, instrument=names[i], start_beat=round(float(sb), 3),
+                items.append(dict(track=i, track_id=tids[i], instrument=names[i],
+                                  start_beat=round(float(sb), 3),
                                   end_beat=round(float(eb), 3), gain_db=boost,
                                   reason=f"section {s['name']} main_lead lift"))
             for i in counters:
-                items.append(dict(track=i, instrument=names[i], start_beat=round(float(sb), 3),
+                items.append(dict(track=i, track_id=tids[i], instrument=names[i],
+                                  start_beat=round(float(sb), 3),
                                   end_beat=round(float(eb), 3),
                                   gain_db=round(-(0.65 if severe else 0.45) * strength, 2),
                                   reason=f"section {s['name']} counter-melody ease"))
             if dom_idx is not None and dom_idx not in leads and dom_idx not in counters:
-                items.append(dict(track=dom_idx, instrument=names[dom_idx],
+                items.append(dict(track=dom_idx, track_id=tids[dom_idx], instrument=names[dom_idx],
                                   start_beat=round(float(sb), 3), end_beat=round(float(eb), 3),
                                   gain_db=round(-0.75 * strength, 2),
                                   reason=f"section {s['name']} competing melody ease"))
@@ -1219,7 +1295,8 @@ def suggest_actions(report, score, strength=1.0):
             if severe:
                 for i, r in enumerate(act_roles):
                     if r in ('harmony', 'background', 'rhythm') and i not in leads and i not in counters:
-                        items.append(dict(track=i, instrument=names[i], start_beat=round(float(sb), 3),
+                        items.append(dict(track=i, track_id=tids[i], instrument=names[i],
+                                          start_beat=round(float(sb), 3),
                                           end_beat=round(float(eb), 3), gain_db=round(-0.4 * strength, 2),
                                           reason=f"section {s['name']} bed ease"))
         if items:
@@ -1261,25 +1338,28 @@ def suggest_actions(report, score, strength=1.0):
         actions.append(dict(kind='mix', path=['masking_min_ratio'],
                             value=round(max(0.22, float(mix.get('masking_min_ratio', 0.34)) - 0.04 * strength), 2)))
         sc = mix.get('sidechain', 'auto')
-        lead_names = [names[i] for i, r in enumerate(roles) if r in LEAD_ROLES]
-        beds = [names[i] for i, r in enumerate(roles) if r in ('harmony', 'background', 'rhythm') and names[i] not in lead_names]
-        kicks = [n for n in names if n == 'kick']
-        if beds:
-            if kicks:
+        lead_ids = [tids[i] for i, r in enumerate(roles) if r in LEAD_ROLES]
+        bed_idx = [i for i, r in enumerate(roles)
+                   if r in ('harmony', 'background', 'rhythm') and tids[i] not in lead_ids]
+        bed_ids = [tids[i] for i in bed_idx]
+        kick_idx = [i for i, n in enumerate(names) if n == 'kick']
+        if bed_ids:
+            if kick_idx:
                 actions.append(dict(kind='mix', path=['sidechain'], value=dict(
-                    source=kicks[0], targets=beds, depth_db=round(min(2.6, 1.8 + 0.25 * strength), 2),
+                    source_ids=[tids[kick_idx[0]]], target_ids=bed_ids,
+                    depth_db=round(min(2.6, 1.8 + 0.25 * strength), 2),
                     attack_ms=8.0, release_ms=150.0, range_db=8.0)))
             else:
                 depth = (float(sc.get('depth_db', 1.8)) if isinstance(sc, dict) else 1.2) + 0.3 * strength
                 actions.append(dict(kind='mix', path=['sidechain'], value=dict(
-                    source='auto', follow_roles=True, targets=beds,
+                    source='auto', follow_roles=True, target_ids=bed_ids,
                     depth_db=round(min(2.6, depth), 2), attack_ms=8.0, release_ms=150.0, range_db=8.0)))
         if freq['masking_index'] > 0.34 or freq['harsh_share'] > 0.24 or mel_low:
-            targets = [names[i] for i, r in enumerate(roles)
-                       if r in ('harmony', 'background', 'rhythm', 'counter_melody')]
-            if targets:
+            eq_ids = [tids[i] for i, r in enumerate(roles)
+                      if r in ('harmony', 'background', 'rhythm', 'counter_melody')]
+            if eq_ids:
                 actions.append(dict(kind='mix', path=['dynamic_eq'], value=dict(
-                    tracks=targets,
+                    track_ids=eq_ids,
                     bands=[dict(freq=3000.0, q=1.0, threshold_db=-34.0, ratio=2.2,
                                 max_cut_db=round(min(3.5, 2.0 + 0.5 * strength), 2),
                                 attack_ms=6.0, release_ms=130.0)])))
@@ -1476,6 +1556,7 @@ def apply_actions(score, actions, strength=1.0):
 
 def _prepare(score, engine=None):
     s = deepcopy(score)
+    trackmod.ensure_track_ids(s)
     s['concert'] = True
     if engine:
         s['engine'] = engine
@@ -1524,9 +1605,11 @@ def _prepare(score, engine=None):
 def critique(score, out, rounds=4, engine=None, verbose=False):
     """Render, evaluate, adjust, re-render; keep the best take (max 4 rounds).
 
-    Evaluator v2.1: per-section melody roles, audio-only dynamics/naturalness,
-    tempo-synced section times, feature coverage reported but not scored, and an
-    anti-gaming check proving config flags cannot raise the total.
+    Engine v2.2: identity by unique track_id/index, per-section melody roles,
+    audio-only dynamics/naturalness, tempo-synced section times, three-way
+    duration check (target / tempo-map / WAV), per-channel DC report, feature
+    coverage reported but not scored, and an anti-gaming check proving config
+    flags cannot raise the total.
     """
     out = Path(out)
     if out.exists():
@@ -1556,11 +1639,17 @@ def critique(score, out, rounds=4, engine=None, verbose=False):
                          issues=rep['issues'], actions_applied=pending_notes,
                          engine=work.get('engine'),
                          coverage=rep['diagnostics']['feature_coverage']['total'],
+                         duration=rep['diagnostics']['duration'],
+                         dc_channels=rep['diagnostics']['dc_channels'],
                          melody_sections=[dict(name=x['name'], lead=x['lead_tracks'],
+                                               lead_track_ids=x.get('lead_track_ids', []),
+                                               lead_indices=x.get('lead_indices', []),
                                                clarity_db=x['clarity_db'],
                                                masking=x['masking_index'],
                                                lead_dominant=x['lead_dominant'],
-                                               dominant=x['dominant_track'])
+                                               dominant=x['dominant_track'],
+                                               dominant_track_id=x.get('dominant_track_id'),
+                                               dominant_index=x.get('dominant_index'))
                                           for x in rep['metrics']['melody_clarity']['sections']])
             history.append(entry)
             kept = False
@@ -1627,18 +1716,23 @@ def critique(score, out, rounds=4, engine=None, verbose=False):
         reported_coverage=best['diagnostics']['feature_coverage']['total'],
         shadow_coverage=shadow_rep['diagnostics']['feature_coverage']['total'],
         notes_unchanged=bool(notes_unchanged), roles_unchanged=bool(roles_unchanged),
+        duration_ok=bool(best['diagnostics']['duration'].get('ok', True)),
         checks=['total invariant to removing performance/acoustics/mix/room/humanize/expression declarations',
                 'notes and events unchanged', 'roles / role_map / lead_intent unchanged',
-                'gain bounds enforced (0.02..1.0)', 'config coverage not included in weights'],
+                'gain bounds enforced (0.02..1.0)', 'config coverage not included in weights',
+                'identity by track_id / 1-based index (no instrument-name identity)',
+                'three-way duration target/tempo/WAV reported; target-52/actual-48 flagged'],
         note='anti-gaming check: the same rendered audio is re-scored without declared config; total must match while coverage drops')
     reports = dict(
+        engine_version=ENGINE_VERSION,
         evaluator_version=EVALUATOR_VERSION,
+        score_track_ids=trackmod.track_ids(score_out),
         initial_warnings=warnings, repairs=[], warnings=warnings,
         chosen_round=max((h['round'] for h in history if h['kept']), default=1),
         evaluation_basis=dict(weights=dict(WEIGHTS),
                               excluded_from_total=['performance/acoustics/mix config flags', 'expression/tempo/velocity declarations', 'feature_coverage diagnostic'],
                               score_basis=best['diagnostics']['score_basis'],
-                              evaluator_version=EVALUATOR_VERSION),
+                              evaluator_version=EVALUATOR_VERSION, engine_version=ENGINE_VERSION),
         anti_gaming=anti_gaming,
         diagnostics=best['diagnostics'],
         rounds=history, best=best)
@@ -1651,7 +1745,8 @@ def critique(score, out, rounds=4, engine=None, verbose=False):
                 scores={f'round{r}': h['total'] for r, h in [(h['round'], h) for h in history]},
                 subscores_baseline=history[0]['subscores'], subscores_final=best['subscores'],
                 feature_coverage=best['diagnostics']['feature_coverage'], anti_gaming=anti_gaming,
-                evaluator_version=EVALUATOR_VERSION,
+                evaluator_version=EVALUATOR_VERSION, engine_version=ENGINE_VERSION,
+                duration=best['diagnostics']['duration'],
                 rounds=len(history), critic_json=str(out / 'critic.json'),
                 report=str(out / 'critic-report.md'))
 
@@ -1662,10 +1757,12 @@ def _markdown(score, history, best, out, anti_gaming=None):
     labels = dict(melody_clarity='主旋律清晰度', harmony='和声合理性', orchestration='配器平衡',
                   dynamics='动态表现', naturalness='实际音频自然度',
                   frequency_conflict='频率冲突', structure='结构与重复控制', technical='技术质量')
-    lines = ['# Music Critic — 自动评价与迭代报告（评价器 v2.1）', '']
+    lines = ['# Music Critic — 自动评价与迭代报告（Engine v2.2 / Evaluator v2.1+）', '']
     lines.append('> 评分为**启发式技术指标**（频谱/能量/事件统计），不是真人审美评价；请结合试听判断。')
-    lines.append('> 本版评价器：主旋律按段落实际 role_map 主奏计算；动态与自然度只读音频；段落时间由速度图计算；'
-                 '演奏/空间/混音配置覆盖率单独报告且**不计入总分**（权重 0）。')
+    lines.append('> Engine v2.2：主奏/反旋律/侧链目标一律按唯一 `track_id` 或 1 基轨道索引识别（不使用乐器名称）；'
+                 '主旋律按段落实际 role_map 主奏计算；动态与自然度只读音频；段落时间由速度图计算；'
+                 '时长分别读取目标/速度图/WAV 并报告偏差；DC offset 为 max(|L均值|,|R均值|) 并记录左右声道；'
+                 '配置覆盖率单独报告且**不计入总分**（权重 0）。')
     lines.append('')
     lines.append('## 分数总览')
     lines.append('')
@@ -1697,12 +1794,15 @@ def _markdown(score, history, best, out, anti_gaming=None):
         lines.append('')
     lines.append('## 最佳版本：按段落主奏的主旋律清晰度')
     lines.append('')
-    lines.append('| 段落 | 起止 (s) | 实际主奏 (role_map) | clarity (dB) | masking | lead-vs-mix (dB) | 主奏是否最突出 | 最突出旋律声部 |')
+    lines.append('| 段落 | 起止 (s) | 实际主奏 (instrument[track_id]) | clarity (dB) | masking | lead-vs-mix (dB) | 主奏是否最突出 | 最突出旋律声部 |')
     lines.append('|---|---:|---|---:|---:|---:|---|---|')
     for x in best['metrics']['melody_clarity'].get('sections', []):
-        lines.append(f"| {x['name']} | {x['start_s']:.2f}–{x['end_s']:.2f} | {'+'.join(x['lead_tracks'])} | "
+        ids = x.get('lead_track_ids') or x['lead_tracks']
+        labels_x = '+'.join(f"{n}[{tid}]" for n, tid in zip(x['lead_tracks'], ids))
+        dom = f"{x['dominant_track']}[{x['dominant_track_id']}]" if x.get('dominant_track') else '—'
+        lines.append(f"| {x['name']} | {x['start_s']:.2f}–{x['end_s']:.2f} | {labels_x} | "
                      f"{x['clarity_db']:+.2f} | {x['masking_index']:.3f} | {x['lead_vs_mix_db']:+.2f} | "
-                     f"{'✓' if x['lead_dominant'] else '✗'} | {x['dominant_track'] or '—'} |")
+                     f"{'✓' if x['lead_dominant'] else '✗'} | {dom} |")
     lines.append('')
     lines.append(f"整体（按段落时长加权）：clarity {best['metrics']['melody_clarity']['clarity_db']:+.2f} dB，"
                  f"masking {best['metrics']['melody_clarity']['masking_index']}，"
@@ -1737,7 +1837,23 @@ def _markdown(score, history, best, out, anti_gaming=None):
                  f"harsh {m['frequency_conflict']['harsh_share']}")
     lines.append(f"- 结构：novelty {m['structure']['section_novelty']}，重复小节 {m['structure']['duplicated_bar_fraction']}")
     lines.append(f"- 技术：peak {m['technical']['peak']} ({m['technical']['peak_dbfs']} dBFS)，active {m['technical']['active_dbfs']} dBFS，"
-                 f"crest {m['technical']['crest_db']} dB，limiter max GR {m['technical']['limiter_max_gr_db']} dB")
+                 f"crest {m['technical']['crest_db']} dB，limiter max GR {m['technical']['limiter_max_gr_db']} dB；"
+                 f"DC L {m['technical'].get('dc_left', 0.0):+.5f} / R {m['technical'].get('dc_right', 0.0):+.5f} "
+                 f"(max |mean| {m['technical'].get('dc', 0.0):.5f})")
+    dline = best['diagnostics'].get('duration')
+    if dline:
+        lines.append('')
+        lines.append('## 时长验证（目标 / 速度图 / 实际 WAV）')
+        lines.append('')
+        lines.append('| 目标 duration_s | 速度图时长 | 实际 WAV 时长 | 目标−实际 (ms) | 目标−速度图 (ms) | 速度图−实际 (ms) | 结论 |')
+        lines.append('|---:|---:|---:|---:|---:|---:|---|')
+        dv = dline.get('deviations_ms', {})
+        lines.append(f"| {dline.get('target_s') if dline.get('target_s') is not None else '—'} | {dline.get('tempo_s')} | "
+                     f"{dline.get('actual_s') if dline.get('actual_s') is not None else '—'} | "
+                     f"{dv.get('target_minus_actual_ms', '—')} | {dv.get('target_minus_tempo_ms', '—')} | "
+                     f"{dv.get('tempo_minus_actual_ms', '—')} | {'✓ 通过' if dline.get('ok') else '✗ 不一致'} |")
+        for it in dline.get('issues', []):
+            lines.append(f"- {it}")
     lines.append('')
     if anti_gaming:
         lines.append('## 防刷分校验')
@@ -1753,7 +1869,9 @@ def _markdown(score, history, best, out, anti_gaming=None):
     lines.append('## 说明与局限')
     lines.append('')
     lines.append('- 权重按用户方案：主旋律清晰度 20%、和声合理性 15%、配器平衡 15%、动态表现 15%、实际音频自然度 10%、频率冲突 10%、结构与重复控制 10%、技术质量 5%。')
-    lines.append('- 主旋律清晰度按段落实际主奏（role_map）计算；反旋律/伴奏在其他段落计入「其他」，并检查声明主奏是否在声学上最突出。')
+    lines.append('- 主旋律清晰度按段落实际主奏（role_map）计算；反旋律/伴奏在其他段落计入「其他」，并检查声明主奏是否在声学上最突出；身份一律用 track_id / 1 基索引，不使用乐器名称（同类乐器多声部、齐奏、对位、主副交换均可区分）。')
+    lines.append('- 时长验证分别读取用户目标时长（score.duration_s）、速度图计算时长（TempoMap.duration）与实际 WAV 时长，报告三者两两偏差；目标 52 s / 实际 48 s 会明确报错并不通过。')
+    lines.append('- DC offset 使用 max(|L 均值|, |R 均值|)，同时记录 dc_left / dc_right；正偏移、负偏移、左右反向偏移都会按最大绝对均值检出。')
     lines.append('- 动态与自然度只读渲染音频；自然度不再读取 performance/acoustics/mix 配置标记；配置/特性使用程度单独列为「演奏功能覆盖率」，权重 0。')
     lines.append('- 段落边界由速度图 + start_beat 实时计算，变速后自动同步；总谱里过期的 start_s 会被报告并可在 critique 中自动修正。')
     lines.append('- 迭代只修改会改变音频的参数（增益、分段落 expression、tempo map 动态、EQ、动态 EQ、侧链、母带、宽度、限幅等），不改写音符/角色；结构/和声根本问题只能报告。')

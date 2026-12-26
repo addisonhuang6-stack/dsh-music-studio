@@ -18,6 +18,8 @@ from pathlib import Path
 
 import numpy as np
 
+import tracks as trackmod
+
 SR = 44100
 BANDS = [(31, 63), (63, 125), (125, 250), (250, 500), (500, 1000),
          (1000, 2000), (2000, 4000), (4000, 8000), (8000, 16000)]
@@ -205,15 +207,18 @@ def _band_energies(x, sr=SR, nfft=4096, hop=4096):
     return out, hop
 
 
-def detect_masking(stems, sr=SR, roles=None, names=None, lead_indices=None, nfft=4096, hop=4096):
+def detect_masking(stems, sr=SR, roles=None, names=None, lead_indices=None, nfft=4096, hop=4096,
+                   tids=None):
     """Estimate how much accompaniment masks the main melody.
 
     ``stems`` is a list of mono/stereo arrays aligned with ``names``/``roles``.
-    Returns per-band lead energy, accompaniment energy, a masking ratio and the
-    most likely culprit tracks for every band.
+    Lead/counter/culprit identity is reported by 0-based index, unique
+    ``track_id`` and instrument label; instrument names alone are never used to
+    decide which track is the lead (two violins are distinct tracks).
     """
     n = len(stems)
     names = names or [f'track{i+1}' for i in range(n)]
+    tids = list(tids) if tids is not None else [f'track-{i+1}' for i in range(n)]
     roles = roles or ['support'] * n
     if lead_indices is None:
         lead_indices = [i for i, r in enumerate(roles) if r in LEAD_ROLES]
@@ -227,7 +232,8 @@ def detect_masking(stems, sr=SR, roles=None, names=None, lead_indices=None, nfft
         track_e.append(e)
     frames = min(len(e) for e in track_e) if track_e else 0
     if frames == 0 or not lead_indices:
-        return dict(masking_index=0.0, lead_tracks=[], bands=[], conflicts=[], clarity_db=0.0)
+        return dict(masking_index=0.0, lead_tracks=[], lead_track_ids=[], lead_indices=[],
+                    bands=[], conflicts=[], clarity_db=0.0)
     track_e = np.stack([e[:frames] for e in track_e])          # (N, T, B)
     lead_e = track_e[lead_indices].sum(axis=0)                  # (T, B)
     other_idx = [i for i in range(n) if i not in lead_indices]
@@ -265,10 +271,11 @@ def detect_masking(stems, sr=SR, roles=None, names=None, lead_indices=None, nfft
         culprits = []
         for i in other_idx:
             e = float(track_e[i][act, b].mean())
-            culprits.append((e, names[i], roles[i]))
+            culprits.append((e, names[i], roles[i], i))
         culprits.sort(reverse=True)
         top = [dict(track=c[1], role=c[2], db=round(10 * math.log10(c[0] + 1e-20), 1),
-                    share=round(c[0] / (oe + 1e-20), 2)) for c in culprits[:3]]
+                    share=round(c[0] / (oe + 1e-20), 2), track_id=tids[c[3]],
+                    track_index=c[3] + 1) for c in culprits[:3]]
         bands.append(dict(lo=lo, hi=hi, center=BAND_CENTERS[b],
                           lead_db=round(10 * math.log10(le + 1e-20), 1),
                           acc_db=round(10 * math.log10(oe + 1e-20), 1),
@@ -279,10 +286,13 @@ def detect_masking(stems, sr=SR, roles=None, names=None, lead_indices=None, nfft
                 conflicts.append(dict(band=f'{lo}-{hi}Hz', center=BAND_CENTERS[b],
                                       masking=round(float(band_mask[b]), 3),
                                       culprit=c['track'], culprit_role=c['role'],
-                                      culprit_share=c['share']))
+                                      culprit_share=c['share'],
+                                      culprit_id=c['track_id'], culprit_index=c['track_index']))
     conflicts.sort(key=lambda c: c['masking'] * (lead_energy_share[BAND_CENTERS.index(c['center'])] if c['center'] in BAND_CENTERS else 0.1), reverse=True)
     return dict(masking_index=round(masking_index, 4), clarity_db=round(clarity_db, 2),
                 lead_tracks=[names[i] for i in lead_indices],
+                lead_track_ids=[tids[i] for i in lead_indices],
+                lead_indices=[i + 1 for i in lead_indices],
                 bands=bands, conflicts=conflicts[:8])
 
 
@@ -638,6 +648,8 @@ def _track_role_at(track, beat):
 def _role_segments(score, sr, frames):
     """[(start_s, end_s, active_lead_indices)] from sections and role maps."""
     dur = frames / sr
+    if score.get('duration_s'):
+        dur = min(dur, float(score['duration_s']))
     tracks = score.get('tracks', [])
     import tempo as tempo_mod
     tm = tempo_mod.TempoMap.from_score(score)
@@ -681,6 +693,7 @@ def auto_sidechain(score, stems, sr, cfg):
         return [], ['sidechain disabled']
     tracks = score.get('tracks', [])
     names = [t['instrument'] for t in tracks]
+    tids = trackmod.track_ids(score)
     roles = [t.get('role') or 'support' for t in tracks]
 
     def idx_of(pred):
@@ -690,23 +703,38 @@ def auto_sidechain(score, stems, sr, cfg):
     if isinstance(raw, dict):
         src = raw.get('source')
         follow = bool(raw.get('follow_roles'))
-        if isinstance(src, str) and src not in ('auto', 'leads'):
-            keys = [i for i, n in enumerate(names) if n == src]
+        # priority: explicit ids/1-based indices, then legacy source names
+        if raw.get('source_ids') is not None:
+            keys = trackmod.resolve_refs(score, raw.get('source_ids'), allow_names=False)
+        elif isinstance(src, str) and src not in ('auto', 'leads'):
+            keys = trackmod.resolve_refs(score, [src], allow_names=True)
         elif isinstance(src, list):
-            keys = [i for i in range(len(tracks)) if names[i] in src or i in src]
+            keys = trackmod.resolve_refs(score, src, allow_names=True)
+            if raw.get('source_indices') is not None:
+                keys = trackmod.resolve_refs(score, raw.get('source_indices'), allow_names=False)
         else:
             keys = []
-        targets = raw.get('targets')
-        if isinstance(targets, list) and targets and all(isinstance(t, int) for t in targets):
-            tgt = [int(t) for t in targets]
+        if raw.get('target_ids') is not None:
+            tgt = [t for t in trackmod.resolve_refs(score, raw.get('target_ids'), allow_names=False) if t not in keys]
+        elif raw.get('target_indices') is not None:
+            tgt = [t for t in trackmod.resolve_refs(score, raw.get('target_indices'), allow_names=False) if t not in keys]
         else:
-            wanted = set(targets or [])
-            tgt = [i for i in range(len(tracks)) if i not in keys and (not wanted or names[i] in wanted or roles[i] in wanted)]
+            targets = raw.get('targets')
+            if isinstance(targets, list) and targets and all(isinstance(t, int) and not isinstance(t, bool) for t in targets):
+                tgt = [(int(t) - 1) if 1 <= int(t) <= len(tracks) else -1 for t in targets]
+                tgt = [t for t in tgt if 0 <= t < len(tracks) and t not in keys]
+            else:
+                wanted = set(targets or [])
+                tgt = [i for i in range(len(tracks)) if i not in keys and
+                       (not wanted or names[i] in wanted or roles[i] in wanted or
+                        tids[i] in wanted or (i + 1) in wanted)]
         if follow:
             lead_pool = keys or _lead_indices(score)
             if lead_pool and tgt:
                 jobs.append(dict(keys=lead_pool, targets=tgt, follow_roles=True,
                                  restrict_keys=bool(keys),
+                                 source_ids=[tids[i] for i in lead_pool],
+                                 target_ids=[tids[i] for i in tgt],
                                  depth_db=float(raw.get('depth_db', 1.8)),
                                  attack_ms=float(raw.get('attack_ms', 8.0)),
                                  release_ms=float(raw.get('release_ms', 140.0)),
@@ -717,8 +745,8 @@ def auto_sidechain(score, stems, sr, cfg):
             jobs.append(dict(keys=keys, targets=tgt, depth_db=float(raw.get('depth_db', 1.8)),
                              attack_ms=float(raw.get('attack_ms', 8.0)),
                              release_ms=float(raw.get('release_ms', 140.0)),
-                             range_db=float(raw.get('range_db', 8.0)), reason='explicit'
-                             ))
+                             range_db=float(raw.get('range_db', 8.0)), reason='explicit',
+                             source_ids=[tids[i] for i in keys], target_ids=[tids[i] for i in tgt]))
         return jobs, [f'explicit sidechain from {[names[i] for i in keys]}']
     # auto: kick ducks bass/pads; otherwise lead ducks accompaniment beds
     kicks = idx_of(lambda i: names[i] == 'kick')
@@ -729,7 +757,8 @@ def auto_sidechain(score, stems, sr, cfg):
         tgt = sorted(dict.fromkeys(tgt))
         if tgt:
             jobs.append(dict(keys=kicks, targets=tgt, depth_db=1.8, attack_ms=8.0, release_ms=140.0,
-                             range_db=8.0, reason='kick ducks bass/pads'))
+                             range_db=8.0, reason='kick ducks bass/pads',
+                             source_ids=[tids[i] for i in kicks], target_ids=[tids[i] for i in tgt]))
             return jobs, [f'kick sidechain -> {[names[i] for i in tgt]}']
     leads = _lead_indices(score)
     if leads:
@@ -737,7 +766,8 @@ def auto_sidechain(score, stems, sr, cfg):
         if tgt:
             dynamic = any(t.get('role_map') for t in tracks)
             jobs.append(dict(keys=leads, targets=tgt, depth_db=1.4, attack_ms=12.0, release_ms=180.0,
-                             range_db=8.0, reason='lead ducks beds', follow_roles=dynamic))
+                             range_db=8.0, reason='lead ducks beds', follow_roles=dynamic,
+                             source_ids=[tids[i] for i in leads], target_ids=[tids[i] for i in tgt]))
             note = (f'role-aware lead sidechain -> {[names[i] for i in tgt]}' if dynamic
                     else f'lead sidechain -> {[names[i] for i in tgt]}')
             return jobs, [note]
@@ -770,6 +800,7 @@ def process(score, tracks_audio, sr=SR, cfg=None):
     cfg = _merge_cfg(cfg)
     tracks = score.get('tracks', [])
     names = [t['instrument'] for t in tracks]
+    tids = trackmod.track_ids(score)
     roles = [t.get('role') or 'support' for t in tracks]
     n = len(tracks)
     if len(tracks_audio) != n:
@@ -785,7 +816,7 @@ def process(score, tracks_audio, sr=SR, cfg=None):
 
     leads = _lead_indices(score)
     # --- analysis before
-    masking_before = detect_masking(stems, sr, roles, names, leads)
+    masking_before = detect_masking(stems, sr, roles, names, leads, tids=tids)
     eq_plan, _, eq_notes = auto_eq_plan(score, stems, sr, cfg, masking_before)
     comp_plan, comp_notes = auto_comp_plan(score, stems, sr, cfg)
     sc_jobs, sc_notes = auto_sidechain(score, stems, sr, cfg)
@@ -793,7 +824,7 @@ def process(score, tracks_audio, sr=SR, cfg=None):
     # --- per-track static EQ + compressor
     for i in range(n):
         x = stems[i]
-        info = dict(instrument=names[i], role=roles[i])
+        info = dict(instrument=names[i], role=roles[i], track_id=tids[i], track_index=i + 1)
         bands = eq_plan.get(i, [])
         if bands:
             x = apply_chain(x, bands, sr)
@@ -817,11 +848,25 @@ def process(score, tracks_audio, sr=SR, cfg=None):
                      attack_ms=6.0, release_ms=120.0)])
     if dyn_cfg:
         targets = dyn_cfg.get('tracks') if isinstance(dyn_cfg, dict) else None
+        target_ids = dyn_cfg.get('track_ids') if isinstance(dyn_cfg, dict) else None
+        target_roles = dyn_cfg.get('roles') if isinstance(dyn_cfg, dict) else None
+        if target_ids is not None:
+            dyn_targets = trackmod.resolve_refs(score, target_ids, allow_names=False)
+        elif targets:
+            dyn_targets = trackmod.resolve_refs(score, targets, allow_names=True)
+            wanted = set(targets)
+            for i in range(n):
+                if (names[i] in wanted or roles[i] in wanted or (i + 1) in wanted) and i not in dyn_targets:
+                    dyn_targets.append(i)
+        elif target_roles:
+            dyn_targets = [i for i, r in enumerate(roles) if r in set(target_roles)]
+        else:
+            dyn_targets = list(range(n))
         band_cfg = (dyn_cfg.get('bands') if isinstance(dyn_cfg, dict) else None) or [
             dict(freq=3200.0, q=1.0, threshold_db=-16.0, ratio=2.5, max_cut_db=3.0,
                  attack_ms=6.0, release_ms=120.0)]
         for i in range(n):
-            if targets and (names[i] not in targets and roles[i] not in targets and i not in targets):
+            if dyn_targets and i not in dyn_targets:
                 continue
             x, di = dynamic_eq(stems[i], sr, band_cfg)
             stems[i] = x
@@ -860,16 +905,23 @@ def process(score, tracks_audio, sr=SR, cfg=None):
                         continue
                     stems[t][ia:ib] = stems[t][ia:ib] * gain[:, None]
                     per_track[t].setdefault('sidechain', []).append(dict(
-                        source=[names[k] for k in keys], depth_db=job['depth_db'],
+                        source=[names[k] for k in keys], source_ids=[tids[k] for k in keys],
+                        depth_db=job['depth_db'],
                         max_gr_db=kinfo['max_gr_db'], reason=job['reason']))
                 union.update(keys)
                 max_gr = max(max_gr, float(kinfo['max_gr_db']))
                 src_secs.append(dict(start_s=round(a, 2), end_s=round(b, 2),
                                      source=[names[k] for k in keys],
+                                     source_ids=[tids[k] for k in keys],
+                                     source_indices=[k + 1 for k in keys],
                                      max_gr_db=kinfo['max_gr_db']))
             if src_secs:
                 applied_sc.append(dict(source=[names[k] for k in sorted(union)],
+                                       source_ids=[tids[k] for k in sorted(union)],
+                                       source_indices=[k + 1 for k in sorted(union)],
                                        targets=[names[t] for t in job['targets']],
+                                       target_ids=[tids[t] for t in job['targets']],
+                                       target_indices=[t + 1 for t in job['targets']],
                                        depth_db=job['depth_db'], max_gr_db=round(max_gr, 2),
                                        follow_roles=True, sections=src_secs,
                                        reason=job['reason']))
@@ -881,10 +933,14 @@ def process(score, tracks_audio, sr=SR, cfg=None):
         for t in job['targets']:
             stems[t] = stems[t] * gain[:, None]
             per_track[t].setdefault('sidechain', []).append(dict(
-                source=[names[k] for k in job['keys']], depth_db=job['depth_db'],
-                max_gr_db=kinfo['max_gr_db'], reason=job['reason']))
+                source=[names[k] for k in job['keys']], source_ids=[tids[k] for k in job['keys']],
+                depth_db=job['depth_db'], max_gr_db=kinfo['max_gr_db'], reason=job['reason']))
         applied_sc.append(dict(source=[names[k] for k in job['keys']],
-                               targets=[names[t] for t in job['targets']], **kinfo))
+                               source_ids=[tids[k] for k in job['keys']],
+                               source_indices=[k + 1 for k in job['keys']],
+                               targets=[names[t] for t in job['targets']],
+                               target_ids=[tids[t] for t in job['targets']],
+                               target_indices=[t + 1 for t in job['targets']], **kinfo))
     # --- per-track width (linear; applied per stem)
     width = cfg.get('width')
     if width is not None:
@@ -894,7 +950,7 @@ def process(score, tracks_audio, sr=SR, cfg=None):
             if w != 1.0:
                 stems[i] = stereo_width(stems[i], w, sr, float(wcfg.get('bass_mono_hz', 0.0)))
                 per_track[i]['width'] = w
-    masking_after = detect_masking(stems, sr, roles, names, leads)
+    masking_after = detect_masking(stems, sr, roles, names, leads, tids=tids)
     mix = sum(stems, np.zeros((frames, 2), dtype=np.float32))
     # --- gain staging: tame the summed bus before the master chain so the
     # bus compressor and limiter only trim transients rather than squash the mix
@@ -961,7 +1017,9 @@ def process(score, tracks_audio, sr=SR, cfg=None):
         config={k: v for k, v in cfg.items() if k not in ('eq_plan',)},
         masking_before=masking_before,
         masking_after=masking_after,
-        eq_plans={names[i] or f'track{i+1}': eq_plan.get(i, []) for i in range(n)},
+        track_ids=tids,
+        eq_plans={(names[i] if names.count(names[i]) == 1 else f'{i+1}-{names[i]}') or f'track{i+1}': eq_plan.get(i, [])
+                  for i in range(n)},
         compressor_plans={f'{i+1}-{names[i]}': comp_plan.get(i) for i in range(n) if i in comp_plan},
         sidechain=applied_sc,
         per_track={f'{i+1}-{names[i]}': per_track[i] for i in range(n)},
@@ -1036,7 +1094,8 @@ def report_from_folder(folder, score=None, cfg=None, lead_indices=None):
     score_, stems = _load_stems(folder, score)
     roles = [t.get('role') or 'support' for t in score_.get('tracks', [])]
     names = [t['instrument'] for t in score_.get('tracks', [])]
-    masking = detect_masking(stems, SR, roles, names, _lead_indices(score_))
+    masking = detect_masking(stems, SR, roles, names, _lead_indices(score_),
+                             tids=trackmod.track_ids(score_))
     return dict(masking=masking, profiles={f'{i+1}-{names[i]}': spectrum_profile(stems[i])
                                            for i in range(len(stems))})
 

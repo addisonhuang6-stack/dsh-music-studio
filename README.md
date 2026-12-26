@@ -20,6 +20,27 @@ multi-style/length validation. Old critic output reported 86.59; re-evaluated
 under v2.1 it is 81.77, and the new critic v2.1 output is 83.23. See
 [`EVALUATOR_FIX_REPORT.md`](EVALUATOR_FIX_REPORT.md).
 
+**Engine v2.2 (2026-12-26)** fixes three issues reproduced independently:
+1. **Lead/role identity by unique `track_id` or 1-based track index — never
+   instrument name** (two violins / two cellos, unison, counterpoint,
+   lead/counter swap, dominance checks, sidechain keys/targets, critic actions,
+   reports, bar signatures). New `scripts/tracks.py` provides canonical ids,
+   `ensure_track_ids`, `resolve_refs` and `labels`; modern compose/refine/critic
+   write `track_id`. Legacy name-based sidechain configs still resolve when the
+   name is unique.
+2. **Three-way duration verification**: every render/review/evaluation now
+   reports the **user target** (`duration_s`), the **tempo-map length** and the
+   **actual WAV length**, with pairwise deviations in ms. A target-52 s /
+   actual-48 s mismatch is explicitly flagged (and penalised in technical), and
+   the renderer/refine refuse mismatches with all three values in the error.
+   `tempo.duration_report` is the shared helper.
+3. **DC offset = max(|L mean|, |R mean|)** with independent `dc_left` /
+   `dc_right`; positive, negative, single-channel and opposite-polarity offsets
+   are all detected (the old signed max missed cases like L=+0.0015, R=−0.004).
+See [`V22_REPORT.md`](V22_REPORT.md) for tests, duplicate-voice demo (two
+violins + two cellos), duration/DC regressions and re-verification of the
+original demo; historical v2.0/v2.1 demos are preserved.
+
 ## Quick start
 
 Use Python 3.12 with NumPy. The built-in synth needs no samples.
@@ -120,8 +141,11 @@ through the same map; the actual duration is computed automatically and
 hold at that beat (notes on the beat start after the fermata); `beat(time)` is
 the inverse; `duration(end_beat)` gives the exact end time; constant maps reduce
 to legacy timing. `tempo.sync_sections(score)` recomputes every section's
-`start_s` from `start_beat` after a tempo edit; the evaluator always derives
-section bounds from the tempo map and reports stale recorded times. Modern
+`start_s` from `start_beat` after a tempo edit; `tempo.duration_report(score,
+actual_s=...)` returns target/tempo-map/WAV durations and pairwise deviations
+(the evaluator reports it in `diagnostics.duration`, and flags target-52 /
+actual-48-style mismatches). The evaluator always derives section bounds from
+the tempo map and reports stale recorded times. Modern
 compose builds section-aware maps from mood tempos (accel./rit./fermata)
 normalised to the requested `duration_s` (exact to a few ms). Modern
 performance/GM renderers and refine use the same map.
@@ -144,14 +168,19 @@ Tracks may declare `role` and/or `role_map: [{start_beat, end_beat, role}]`.
 Modern compose switches leads between sections, writes `role_map` segments and
 declares intentional overlaps with `lead_intent` (`unison`, `counterpoint`,
 `call_response`, `allowed`); `allow_lead_overlap: true` also accepts overlaps.
+**Identity is by unique `track_id` (or 1-based track index), never by instrument
+name**: multiple tracks may share an instrument (`violin` ×2, `cello` ×2);
+hand-written duplicate-instrument scores render/evaluate/refine correctly, and
+unison/counterpoint/lead-swap are distinguished by `track_id`/`track_index`.
 `refine.py` detects overlapping `main_lead`/`lead` tracks, classifies them from
 the notes (same pitches → unison, interleaved onsets → call-response, different
 pitches together → counterpoint) and reports undeclared overlaps as **main
-melody competition** warnings. It balances gains against the role table (using
-base-role section levels for role-switching tracks) and writes the per-section
-role differences into each track's `expression` curve, so switching is audible
-in any renderer. The review records `role_automation`, `role_sections`,
-`role_conflicts`, `tempo` and `mix`.
+melody competition** warnings; entries include `track_ids`, `track_index` and
+`labels`. It balances gains against the role table (using base-role section
+levels for role-switching tracks) and writes the per-section role differences
+into each track's `expression` curve, so switching is audible in any renderer.
+The review records `role_automation`, `role_sections`, `role_conflicts`,
+`tempo`, `duration` and `mix`.
 
 Legacy roles (`lead`, `support`, `pulse`, `bass`, `accent`) and their old
 offsets are still supported; scores using only those keep original refine
@@ -187,8 +216,10 @@ per-instrument/role high-pass and tone shaping, masking-aware cuts derived from
 the **actual stems** (lead vs accompaniment bands), optional dynamic EQ,
 sidechain compression (kick → bass/beds, or lead → beds; auto or explicit;
 **role-aware**: with `role_map`, the sidechain key follows the active main lead
-per section, and a silent key never ducks), bus compression, master EQ, stereo
-width, bass mono-ing, and a look-ahead limiter; plus pre-master gain staging. `mixing.py analyze` / `mix` CLI can
+per section, and a silent key never ducks; targets/sources can be given as
+`source_ids` / `target_ids` (track ids or 1-based indices), never requiring
+unique instrument names), bus compression, master EQ, stereo width, bass
+mono-ing, and a look-ahead limiter; plus pre-master gain staging. `mixing.py analyze` / `mix` CLI can
 inspect any stem folder. `render(..., mix_report=path)` writes a full report:
 EQ plans, compressor/limiter curves, masking before/after, sidechain jobs,
 master settings and gain staging. Stems are processed and carry the master
@@ -221,6 +252,12 @@ technical quality 5 %. **Evaluator v2.1** semantics:
   with `performance`/`acoustics`/`mix`/`room`/`humanize`/`expression`
   declarations removed — the total must match while coverage drops — plus checks
   that notes/events and roles/role_map/lead_intent are unchanged.
+- **Engine v2.2 additions**: lead/dominant/section-action/sidechain identity by
+  `track_id` / 1-based index (duplicate instruments, unison, counterpoint, swaps);
+  three-way duration report (target / tempo-map / WAV) with target-52/actual-48
+  detection; per-channel DC offset `max(|L mean|, |R mean|)` with `dc_left` /
+  `dc_right`. `critic.json`/report carry `engine_version: "2.2"`,
+  `rounds[].duration`, `diagnostics.dc_channels`, `anti_gaming.duration_ok`.
 
 The critic identifies concrete issues, changes only audio-affecting parameters
 (gains, section-local expression balance, tempo contour, EQ, dynamic EQ,
@@ -238,10 +275,10 @@ Deep structural/harmonic problems can only be reported, not fixed automatically.
 Measured on an original 48 s test piece: v2.1 baseline 75.36 → critic 83.23
 (+7.87; dark-section lead clarity −3.68 → +3.77 dB); old critic output reported
 86.59 under the old evaluator but re-evaluates to 81.77 under v2.1 (stale
-sections by 1258 ms, dark lead −3.34 dB). See
-[`EVALUATOR_FIX_REPORT.md`](EVALUATOR_FIX_REPORT.md) and
-[`UPGRADE_REPORT.md`](UPGRADE_REPORT.md) for the v2 engine data, tempo-map
-verification and legacy compatibility checks.
+sections by 1258 ms, dark lead −3.34 dB). Engine v2.2 keeps those scores
+unchanged while adding identity/duration/DC verification; see
+[`V22_REPORT.md`](V22_REPORT.md), [`EVALUATOR_FIX_REPORT.md`](EVALUATOR_FIX_REPORT.md)
+and [`UPGRADE_REPORT.md`](UPGRADE_REPORT.md).
 
 ## Score format
 
@@ -275,7 +312,7 @@ and byte-identical WAV output — verified against the previous release on
 ## Tests
 
 ```sh
-python3 -m unittest discover -s scripts/tests          # 73 engine tests, no samples required
+python3 -m unittest discover -s scripts/tests          # 86 engine tests, no samples required
 DSH_TEST_LIBRARIES=1 python3 -m unittest discover -s scripts/tests
 ```
 
@@ -284,7 +321,9 @@ performance (vibrato, portamento, pitch bend, breath, humanise, strum), dynamic
 roles/role_map/lead-conflict detection, legacy compatibility, the modern
 pipeline, the critic loop, evaluator v2.1 regressions (config decoupling,
 per-section lead sets, stale-section sync, anti-gaming, multi-style/length
-validation), and the original composer/sampler/performance tests.
+validation), Engine v2.2 regressions (track_id/index identity with duplicate
+instruments/unison/counterpoint/lead swaps, target-52/actual-48 duration,
+per-channel DC offsets), and the original composer/sampler/performance tests.
 Sample-dependent tests skip automatically when the libraries are absent.
 
 The MIT license covers this repository's code and documentation. No sound banks,

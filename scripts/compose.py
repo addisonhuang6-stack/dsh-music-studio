@@ -459,7 +459,8 @@ def _compose_modern(brief, seed, seconds=None, bpm=None, moods=None, instruments
             static_role[n] = 'harmony'
     tracks = {}
     for i, n in enumerate(chosen):
-        tracks[n] = dict(instrument=n, events=[], _bar_roles=[])
+        # unique identity independent of instrument name (duplicate instruments allowed in hand-written scores)
+        tracks[n] = dict(instrument=n, track_id=f'track-{i + 1}', events=[], _bar_roles=[])
     # sections, lead choices
     sec_of_bar = []
     for i in range(bars):
