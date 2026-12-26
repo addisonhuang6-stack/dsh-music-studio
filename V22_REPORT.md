@@ -136,7 +136,7 @@
   - `duration-regression/`、`dc-regression/`
   - `old-variants` 重评结果（旧音频在旧目录，未复制）
 - 复现：`python3 scripts/music_critic.py <score.json> <new-dir> --rounds 4`；`python3 -m unittest discover -s scripts/tests`。
-- 下一步：P2 Composition Critic（受控音符级修改；报告见 `P2_COMPOSITION_CRITIC_REPORT.md`）。
+- 后续：P2 Composition Critic 已完成（受控音符级修改），见 `P2_COMPOSITION_CRITIC_REPORT.md`；P2 新增 12 项测试后全套为 skill **103** / repo **98**（v2.2 交付时为 91/86）。
 
 ---
 

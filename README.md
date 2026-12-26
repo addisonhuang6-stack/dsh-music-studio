@@ -41,6 +41,19 @@ See [`V22_REPORT.md`](V22_REPORT.md) for tests, duplicate-voice demo (two
 violins + two cellos), duration/DC regressions and re-verification of the
 original demo; historical v2.0/v2.1 demos are preserved.
 
+**P2 Composition Critic (2026-12-26)** adds `scripts/composition_critic.py`, a
+**controlled note-level** reviewer for original scores. Where the audio critic
+only changes performance/mix parameters, P2 analyses melody, harmony, thematic
+development, narrative arc and score craft, then applies bounded **note edits**
+(pitch/duration/velocity, a few passing tones, cadence roots, accents/octave
+doublings) under guardrails: source untouched, only note events changed, edit
+budget, range/overlap/duration/audit checks, note diff + before/after reasons,
+greedy A/B by composition score, audio guard, and `--plan-only`. On the original
+48 s piece composition score rises 70.22 → 86.02 (+15.80, 94 edits; audio
+reference 75.36 → 77.06); the two-violin/two-cello piece rises 70.62 → 80.44
+(+9.82) with track identity preserved. See
+[`P2_COMPOSITION_CRITIC_REPORT.md`](P2_COMPOSITION_CRITIC_REPORT.md).
+
 ## Quick start
 
 Use Python 3.12 with NumPy. The built-in synth needs no samples.
@@ -280,6 +293,69 @@ unchanged while adding identity/duration/DC verification; see
 [`V22_REPORT.md`](V22_REPORT.md), [`EVALUATOR_FIX_REPORT.md`](EVALUATOR_FIX_REPORT.md)
 and [`UPGRADE_REPORT.md`](UPGRADE_REPORT.md).
 
+### 7. P2 Composition Critic — controlled note-level revision — `scripts/composition_critic.py`
+
+The audio critic never rewrites notes. **P2 Composition Critic** works directly
+on an original score and performs **controlled note-level edits** focused on
+melody, harmony, thematic development and musical narrative. It writes a new
+score, note-level diff and report; the input score/audio is never overwritten.
+
+**Composition score** (transparent heuristics, weights): melody 25 % (stepwise
+motion, large leaps, repeated notes, range, strong-beat chord tones,
+non-chord-tone resolution, phrase cadences), harmony 25 % (chord-tone fit,
+dissonance, parallel fifths/octaves between independent voices, progression
+variety, cadences), thematic development 20 % (motif recall contour, exact
+phrase/bar repetition, section contrast), narrative 20 % (section energy arc,
+climax position, ending weight, final tonic resolution, velocity spread), craft
+10 % (range, overlaps, coverage, lead/bass presence, audit). Lead and track
+identity use `track_id` / 1-based index only (same as v2.2).
+
+**Controlled operators (9)**: `strengthen_cadence`, `phrase_cadence`,
+`fix_parallels`, `fix_non_chord_tones`, `fix_large_leaps`, `recall_motif`,
+`vary_repetition`, `add_passing_tones`, `shape_energy`. Each edit is logged
+with `op`, `track_id`, 1-based track index, beat, before/after and reason.
+
+**Guardrails**: only note events may change — track count, instruments,
+`track_id`, roles / `role_map` / `lead_intent`, tempo map, sections, duration,
+mix/acoustics/performance and expression are verified unchanged; every
+candidate is checked for valid pitch range, no same-pitch overlap, unchanged
+duration coverage and no new audit warnings; edit budget defaults to 20 % of
+original events (per-operator/per-bar caps); each round is greedy A/B by
+composition score (monotonic); if rendered, a `music_critic` v2.2 audio score is
+used only as a guard (a round that drops >3.0 is rolled back) and as report
+reference — it does not decide note-level acceptance.
+
+Measured on the original 48 s piece: composition 70.22 → 86.02 (+15.80;
+94 edits/104 budget; melody 63.3→80.4, harmony 69.9→95.9, thematic 54.4→80.3,
+narrative 80.2→79.4, craft 100); audio reference 75.36 → 77.06; 0 out-of-range,
+0 overlaps, 0 audit warnings. On the duplicate-voice piece (two violins/two
+cellos): composition 70.62 → 80.44 (+9.82; 44 edits; track_id preserved);
+audio reference 75.38 → 74.00 (guard passed, audio can drop — the two metrics
+are not the same thing). Remaining issues and limitations (heuristic metrics,
+4/4 bar assumption, simple key/chord estimation, parallel detection exclusions,
+greedy local optimum) are listed in
+[`P2_COMPOSITION_CRITIC_REPORT.md`](P2_COMPOSITION_CRITIC_REPORT.md).
+
+```sh
+# controlled note-level revision (new directory; renders + audio guard)
+python3 scripts/composition_critic.py input-score.json revised --rounds 4 --max-edit-fraction 0.25
+
+# review/plan only: no note edits, no render
+python3 scripts/composition_critic.py input-score.json plan --plan-only
+
+# composition-only (faster; no audio render/guard)
+python3 scripts/composition_critic.py input-score.json revised --no-render --rounds 3
+```
+
+Outputs: `score.json`, `input-score.json`, `notes-diff.json`,
+`composition-analysis.json`, `rounds/round-N.json`,
+`composition-critic-report.md`, `music.wav` + stems + `mix-report.json` +
+`audio-evaluation.json` (when rendered). Demos:
+`music-engine-upgrade/p2-composition-critic/` (`demo-48s/`,
+`duplicate-voices/`, `plan-only-48s/`).
+
+---
+
 ## Score format
 
 Score-level settings: `bpm`, optional `seed`, `concert`, `duration_s`, `room`
@@ -312,7 +388,7 @@ and byte-identical WAV output — verified against the previous release on
 ## Tests
 
 ```sh
-python3 -m unittest discover -s scripts/tests          # 86 engine tests, no samples required
+python3 -m unittest discover -s scripts/tests          # 98 engine tests, no samples required
 DSH_TEST_LIBRARIES=1 python3 -m unittest discover -s scripts/tests
 ```
 
@@ -323,7 +399,9 @@ pipeline, the critic loop, evaluator v2.1 regressions (config decoupling,
 per-section lead sets, stale-section sync, anti-gaming, multi-style/length
 validation), Engine v2.2 regressions (track_id/index identity with duplicate
 instruments/unison/counterpoint/lead swaps, target-52/actual-48 duration,
-per-channel DC offsets), and the original composer/sampler/performance tests.
+per-channel DC offsets), P2 composition critic (key/chord/motif/energy analysis,
+controlled operators, guardrails, loop/diff/plan-only, audio guard + three-way
+duration), and the original composer/sampler/performance tests.
 Sample-dependent tests skip automatically when the libraries are absent.
 
 The MIT license covers this repository's code and documentation. No sound banks,
