@@ -47,7 +47,7 @@ from ensemble import render
 from refine import RANGES, audit, base_role, role_at
 
 ENGINE_VERSION = '2.2'
-COMPOSITION_VERSION = 'p2.0'
+COMPOSITION_VERSION = 'p2.1'
 WEIGHTS = dict(melody=0.25, harmony=0.25, thematic=0.20, narrative=0.20, craft=0.10)
 PERC = {'kick', 'snare', 'hat', 'timpani', 'bell', 'glock', 'drum'}
 MAJOR = [0, 2, 4, 5, 7, 9, 11]
@@ -839,7 +839,91 @@ def _build_issues(raw, subs):
 
 
 # --------------------------------------------------------------------------- operator helpers
-def _context(score):
+def resolve_locks(score, locks):
+    """Resolve a user lock spec into concrete track indices / section indices / ranges / chords / instruments.
+
+    ``locks`` keys (all optional):
+      * ``tracks``: track ids or 1-based indices to freeze (no note edits; these are
+        the user-locked melody / voice tracks);
+      * ``sections``: section names or 1-based indices (or ``"all"``) to freeze;
+      * ``chords``: true -> the per-bar chord progression (root + triad pitch classes)
+        must not change (cadence/harmony edits are skipped);
+      * ``instruments``: list of instrument names to freeze (empty list = freeze current
+        instrumentation; None = not locked).
+    Unknown track/section references raise ValueError (never silently ignored).
+    """
+    if not locks:
+        return dict(_resolved=True, tracks=[], sections=[], section_ranges=[], chords=False,
+                    instruments=None)
+    if locks.get('_resolved'):
+        return locks
+    sc = deepcopy(score)
+    trackmod.ensure_track_ids(sc)
+    tm = tempo_mod.TempoMap.from_score(sc)
+    total = _total_beats(sc)
+    sections = _section_list(sc, tm, total)
+    trefs = locks.get('tracks') or []
+    if isinstance(trefs, (str, int)) and not isinstance(trefs, bool):
+        trefs = [trefs]
+    resolved = []
+    for ref in trefs:
+        got = trackmod.resolve_refs(sc, [ref], allow_names=False)
+        if not got:
+            raise ValueError(f'unknown lock track reference: {ref!r}')
+        if got[0] not in resolved:
+            resolved.append(got[0])
+    secs = []
+    srefs = locks.get('sections') or []
+    if isinstance(srefs, (str, int)) and not isinstance(srefs, bool):
+        srefs = [srefs]
+    for ref in srefs:
+        if isinstance(ref, int) and not isinstance(ref, bool):
+            idxs = [ref - 1]
+        else:
+            txt = str(ref).strip()
+            if txt.lower() == 'all':
+                idxs = list(range(len(sections)))
+            elif txt in [x['name'] for x in sections]:
+                idxs = [[x['name'] for x in sections].index(txt)]
+            elif txt.isdigit():
+                idxs = [int(txt) - 1]
+            else:
+                raise ValueError(f'unknown lock section reference: {ref!r}')
+        for idx in idxs:
+            if not 0 <= idx < len(sections):
+                raise ValueError(f'lock section out of range: {ref!r}')
+            if idx not in secs:
+                secs.append(idx)
+    secs.sort()
+    inst = locks.get('instruments', None)
+    if inst is not None:
+        inst = [inst] if isinstance(inst, str) else list(inst)
+        if not inst:
+            inst = [t['instrument'] for t in sc.get('tracks', [])]
+    ranges = [(sections[i]['start_beat'], sections[i]['end_beat']) for i in secs]
+    return dict(_resolved=True, tracks=resolved, sections=secs, section_ranges=ranges,
+                chords=bool(locks.get('chords')), instruments=inst)
+
+
+def _lock_ctx(ctx):
+    lk = ctx.get('locks')
+    return lk if lk and lk.get('_resolved') else None
+
+
+def _beat_locked(ctx, beat):
+    lk = _lock_ctx(ctx)
+    if not lk:
+        return False
+    b = float(beat)
+    return any(a - 1e-6 <= b < e - 1e-6 for a, e in lk.get('section_ranges', []))
+
+
+def _track_locked(ctx, ti):
+    lk = _lock_ctx(ctx)
+    return bool(lk and ti in lk.get('tracks', []))
+
+
+def _context(score, locks=None):
     sc = deepcopy(score)
     trackmod.ensure_track_ids(sc)
     tm = tempo_mod.TempoMap.from_score(sc)
@@ -851,7 +935,7 @@ def _context(score):
     chords = _estimate_chords(sc, key, sections, bars, notes)
     lead = _lead_notes_by_section(sc, sections, bars, notes)
     return dict(score=sc, tm=tm, total=total, bars=bars, notes=notes, key=key,
-                sections=sections, chords=chords, lead=lead)
+                sections=sections, chords=chords, lead=lead, locks=resolve_locks(sc, locks))
 
 
 def _sort_all(score):
@@ -944,10 +1028,22 @@ def op_strengthen_cadence(score, ctx, limit):
     sections, chords, tracks = ctx['sections'], ctx['chords'], score['tracks']
     if not chords:
         return edits
+    lk = _lock_ctx(ctx)
+    if lk and lk.get('chords'):
+        return edits                      # chord progression is user-locked
+    if lk:
+        sections = [s for s in sections if s['index'] not in lk['sections']]
+        if not sections:
+            return edits
+    locked_tracks = set(lk['tracks']) if lk else set()
     bass_idx = [i for i, t in enumerate(tracks)
-                if base_role(t, score) in BASS_ROLES or t['instrument'] in BASS_INSTR]
+                if (base_role(t, score) in BASS_ROLES or t['instrument'] in BASS_INSTR)
+                and i not in locked_tracks]
     harm_idx = [i for i, t in enumerate(tracks)
-                if t['instrument'] not in PERC and base_role(t, score) in ('harmony', 'background')]
+                if t['instrument'] not in PERC and base_role(t, score) in ('harmony', 'background')
+                and i not in locked_tracks]
+    if not bass_idx and not harm_idx:
+        return edits
     bar_edits = {}
 
     def target_bar(bar, pcs, root_pc, tag, bar_limit=4, use_harm=True):
@@ -1039,6 +1135,9 @@ def op_phrase_cadence(score, ctx, limit):
     tonic_pcs, tonic_root = _tonic_pcs(key)
     sections = ctx['sections']
     lines = ctx['lead']
+    lk = _lock_ctx(ctx)
+    if lk:
+        sections = [s for s in sections if s['index'] not in lk['sections']]
     for s in reversed(sections):
         if len(edits) >= limit:
             break
@@ -1050,6 +1149,8 @@ def op_phrase_cadence(score, ctx, limit):
             if len(edits) >= limit:
                 break
             ti = item['track_index']
+            if _track_locked(ctx, ti):
+                continue
             ns = item['notes']
             last = ns[-1]
             tr = score['tracks'][ti]
@@ -1118,11 +1219,27 @@ def op_fix_parallels(score, ctx, limit):
             bass = base_role(tr, score) in BASS_ROLES or tr['instrument'] in BASS_INSTR
             cands.append(((2 if lead else 0) + (1 if bass else 0), ti))
         cands.sort()
-        _, mt = cands[0]
+        lk = _lock_ctx(ctx)
+        t1 = para.get('next_beat', para['at_beat'] + 1.0)
+        bar_guess = int(t1 // 4.0)
+        mt = None
+        for _, cand_ti in cands:
+            if _track_locked(ctx, cand_ti):
+                continue
+            if _beat_locked(ctx, t1):
+                continue
+            ctr = score['tracks'][cand_ti]
+            if lk and lk.get('chords') and (base_role(ctr, score) in BASS_ROLES or
+                                            ctr['instrument'] in BASS_INSTR or
+                                            base_role(ctr, score) in ('harmony', 'background')):
+                continue
+            mt = cand_ti
+            break
+        if mt is None:
+            continue
         other = ia if mt == ib else ib
         tr = score['tracks'][mt]
         ev = tr['events']
-        t1 = para.get('next_beat', para['at_beat'] + 1.0)
         # locate the note at the *second* pair by pitches
         p_move = para['pitches'][2] if mt == ia else para['pitches'][3]
         p_other = para['pitches'][3] if mt == ia else para['pitches'][2]
@@ -1195,6 +1312,8 @@ def op_fix_non_chord_tones(score, ctx, limit):
         for i, n in enumerate(ns):
             if len(edits) >= limit:
                 break
+            if _track_locked(ctx, ti) or _beat_locked(ctx, n['start']):
+                continue
             bar = min(max(n['bar'], 0), len(ctx['chords']) - 1)
             ch = ctx['chords'][bar]
             p = n['pitch']
@@ -1242,6 +1361,8 @@ def op_fix_large_leaps(score, ctx, limit):
         for i in range(1, len(ns)):
             if len(edits) >= limit:
                 break
+            if _track_locked(ctx, ti) or _beat_locked(ctx, ns[i]['start']):
+                continue
             a, b = ns[i - 1]['pitch'], ns[i]['pitch']
             iv = b - a
             if abs(iv) <= 7:
@@ -1281,7 +1402,11 @@ def op_recall_motif(score, ctx, limit):
     sections = ctx['sections']
     if len(sections) < 2 or len(edits) >= limit:
         return edits
-    m_first = [x for x in ctx['lead'] if x['section'] == 0 and x['notes']]
+    lk = _lock_ctx(ctx)
+    unlocked_sections = [s for s in sections if not (lk and s['index'] in lk['sections'])]
+    if len(unlocked_sections) < 2:
+        return edits
+    m_first = [x for x in ctx['lead'] if x['section'] == 0 and x['notes'] and not _track_locked(ctx, x['track_index'])]
     if not m_first:
         return edits
     motif = [n for n in m_first[0]['notes'] if n['start'] < sections[0]['start_beat'] + 8.0]
@@ -1290,8 +1415,8 @@ def op_recall_motif(score, ctx, limit):
     m_int = [motif[i + 1]['pitch'] - motif[i]['pitch'] for i in range(len(motif) - 1)]
     # choose the weakest later section (lowest first-phrase similarity)
     best = None
-    for s in sections[1:]:
-        items = [x for x in ctx['lead'] if x['section'] == s['index'] and x['notes']]
+    for s in unlocked_sections[1:]:
+        items = [x for x in ctx['lead'] if x['section'] == s['index'] and x['notes'] and not _track_locked(ctx, x['track_index'])]
         if not items:
             continue
         phrase = [n for n in items[0]['notes'] if s['start_beat'] <= n['start'] < s['start_beat'] + 8.0]
@@ -1303,7 +1428,7 @@ def op_recall_motif(score, ctx, limit):
     _, s, _ = best
     start_bar = s['start_bar']
     local_root = ctx['chords'][_clamp(start_bar, 0, len(ctx['chords']) - 1)]['root_pc']
-    items = [x for x in ctx['lead'] if x['section'] == s['index'] and x['notes']]
+    items = [x for x in ctx['lead'] if x['section'] == s['index'] and x['notes'] and not _track_locked(ctx, x['track_index'])]
     for item in items:
         if len(edits) >= limit:
             break
@@ -1349,8 +1474,11 @@ def op_vary_repetition(score, ctx, limit):
     edits = []
     sections = ctx['sections']
     phrases = []
+    lk = _lock_ctx(ctx)
     for s in sections:
-        items = [x for x in ctx['lead'] if x['section'] == s['index'] and x['notes']]
+        if lk and s['index'] in lk['sections']:
+            continue
+        items = [x for x in ctx['lead'] if x['section'] == s['index'] and x['notes'] and not _track_locked(ctx, x['track_index'])]
         if not items:
             continue
         item = items[0]
@@ -1400,6 +1528,8 @@ def op_add_passing_tones(score, ctx, limit):
         for i, n in enumerate(ns):
             if len(edits) >= limit - 1:
                 break
+            if _track_locked(ctx, ti) or _beat_locked(ctx, n['start']):
+                continue
             if n['length'] < 1.2:
                 continue
             bar = min(max(n['bar'], 0), len(ctx['chords']) - 1)
@@ -1457,6 +1587,9 @@ def op_shape_energy(score, ctx, limit):
     if not needs:
         return edits
     final_sec = sections[-1]
+    lk = _lock_ctx(ctx)
+    if lk and final_sec['index'] in lk['sections']:
+        return edits                      # locked final section: leave its energy/ending alone
     # 1) boost final-section notes (lead, bass, accent first)
     f_bars = set(range(final_sec['start_bar'], final_sec['end_bar'] + 1))
     lead_idx = {i for i, t in enumerate(score['tracks'])
@@ -1484,6 +1617,8 @@ def op_shape_energy(score, ctx, limit):
     for pr, st, ti, ei in priority:
         if used >= vel_cap:
             break
+        if _track_locked(ctx, ti):
+            continue
         e = score['tracks'][ti]['events'][ei]
         if _set_event_velocity(score, ti, ei, float(e[3]) * boost, 'shape_energy', edits,
                                f'final section climax: velocity x{boost:.2f} (bar {int(st // 4) + 1})'):
@@ -1493,10 +1628,16 @@ def op_shape_energy(score, ctx, limit):
     if contrast < 0.20 and ns > 1 and final_e >= max_e - 0.03:
         quiet_idx = int(np.argmin(energies[:-1])) if len(energies) > 1 else 0
         qsec = sections[quiet_idx]
-        qlead = {i for i, t in enumerate(score['tracks'])
-                 if any(role_at(t, (qsec['start_beat'] + qsec['end_beat']) / 2.0) in LEAD_ROLES for _ in [0])}
+        if lk and qsec['index'] in lk['sections']:
+            qsec = None
+        qlead = set()
+        if qsec is not None:
+            qlead = {i for i, t in enumerate(score['tracks'])
+                     if any(role_at(t, (qsec['start_beat'] + qsec['end_beat']) / 2.0) in LEAD_ROLES for _ in [0])}
         q_used = 0
-        for ti, tr in enumerate(score['tracks']):
+        for ti, tr in (enumerate(score['tracks']) if qsec is not None else []):
+            if _track_locked(ctx, ti):
+                continue
             if base_role(tr, score) not in ('bass', 'accent', 'harmony') and ti not in qlead and tr['instrument'] not in PERC:
                 continue
             for ei, e in enumerate(list(tr['events'])):
@@ -1512,7 +1653,10 @@ def op_shape_energy(score, ctx, limit):
                   if t['instrument'] in ACCENT_INSTR or base_role(t, score) == 'accent']
     if accent_idx:
         ti = accent_idx[0]
-        tr = score['tracks'][ti]
+        if _track_locked(ctx, ti):
+            accent_idx = []
+        tr = score['tracks'][ti] if accent_idx else None
+    if accent_idx:
         lo, hi = _pitch_range(tr['instrument'])
         hits = [final_sec['start_beat'], max(final_sec['start_beat'], (final_sec['end_bar']) * 4.0)]
         for st0 in hits:
@@ -1540,6 +1684,8 @@ def op_shape_energy(score, ctx, limit):
                   if any(role_at(t, (final_sec['start_beat'] + final_sec['end_beat']) / 2.0) in LEAD_ROLES for _ in [0])]
         added = 0
         for ti in f_lead:
+            if _track_locked(ctx, ti):
+                continue
             tr = score['tracks'][ti]
             if tr['instrument'] in PERC:
                 continue
@@ -1622,8 +1768,27 @@ def _diff_events(orig, cand):
     return out
 
 
-def _validate_candidate(orig, cand, max_edits, edits_used, orig_event_count):
-    """Check structural guardrails, note ranges/overlaps, coverage and audit."""
+def _chords_preserved(orig, cand):
+    """Chord-lock check: per-bar chord root + triad pitch classes must be unchanged."""
+    oc = deepcopy(orig)
+    trackmod.ensure_track_ids(oc)
+    cc = deepcopy(cand)
+    trackmod.ensure_track_ids(cc)
+    tm = tempo_mod.TempoMap.from_score(oc)
+    total = _total_beats(oc)
+    bars = max(1, int(math.ceil(total / 4.0)))
+    key = _infer_key(oc, _note_list(oc))
+    sections = _section_list(oc, tm, total)
+    co = _estimate_chords(oc, key, sections, bars, _note_list(oc))
+    cc_ch = _estimate_chords(cc, key, sections, bars, _note_list(cc))
+    for i, (a, b) in enumerate(zip(co, cc_ch)):
+        if a['root_pc'] != b['root_pc'] or a['pcs'] != b['pcs']:
+            return False, f'locked chord progression changed at bar {i + 1}: {a["name"]} → {b["name"]}'
+    return True, ''
+
+
+def _validate_candidate(orig, cand, max_edits, edits_used, orig_event_count, locks=None):
+    """Check structural guardrails, note ranges/overlaps, coverage, audit and user locks."""
     reasons = []
     ometa, otracks = _run_signature(orig)
     cmeta, ctracks = _run_signature(cand)
@@ -1686,7 +1851,68 @@ def _validate_candidate(orig, cand, max_edits, edits_used, orig_event_count):
         wc = audit(cand)
         if len(wc) > len(wo):
             reasons.append(f'new audit warnings: {wc[len(wo):][:2]}')
+    if not reasons and locks:
+        try:
+            lk = resolve_locks(orig, locks)
+        except Exception as e:
+            reasons.append(f'lock resolution failed: {e}')
+            lk = None
+        if lk:
+            for ti in lk['tracks']:
+                if orig['tracks'][ti].get('events') != cand['tracks'][ti].get('events'):
+                    reasons.append(f'locked track {ti + 1} ({trackmod.track_ids(cand)[ti]}) was modified')
+            if lk['section_ranges']:
+                from collections import Counter
+
+                def sec_events(sc):
+                    out = []
+                    for t in sc.get('tracks', []):
+                        for e in t.get('events', []):
+                            st = float(e[0])
+                            if any(a - 1e-6 <= st < b - 1e-6 for a, b in lk['section_ranges']):
+                                out.append(json.dumps(e, sort_keys=True))
+                    return Counter(out)
+                if sec_events(orig) != sec_events(cand):
+                    reasons.append('locked section content changed')
+            if lk['chords']:
+                okc, msg = _chords_preserved(orig, cand)
+                if not okc:
+                    reasons.append(msg)
+            if lk['instruments'] is not None:
+                ci = [t.get('instrument') for t in cand.get('tracks', [])]
+                if ci != lk['instruments']:
+                    reasons.append(f'locked instrumentation changed: {ci} != {lk["instruments"]}')
     return (len(reasons) == 0), reasons
+
+
+def _check_audio_guard(audio_total, baseline_total, prev_total, max_round_drop, max_total_drop):
+    """Per-round and cumulative (vs original) audio-drop guard."""
+    reasons = []
+    drop_round = (prev_total - audio_total) if prev_total is not None else 0.0
+    drop_total = baseline_total - audio_total
+    if drop_round > max_round_drop + 1e-9:
+        reasons.append(f'per-round audio drop {drop_round:.2f} > {max_round_drop:.2f}')
+    if drop_total > max_total_drop + 1e-9:
+        reasons.append(f'cumulative audio drop {drop_total:.2f} > {max_total_drop:.2f} (vs original)')
+    detail = dict(audio_total=round(audio_total, 2), drop_from_prev=round(drop_round, 2),
+                  drop_from_baseline=round(drop_total, 2),
+                  per_round_limit=max_round_drop, total_limit=max_total_drop)
+    return (len(reasons) == 0), reasons, detail
+
+
+def _copy_audio_artifacts(src, dst):
+    """Copy rendered audio artifacts from a verified evaluation folder into the output dir."""
+    src, dst = Path(src), Path(dst)
+    if not src.exists():
+        return []
+    copied = []
+    for p in sorted(src.iterdir()):
+        if not p.is_file():
+            continue
+        if p.name == 'music.wav' or (p.name.startswith('music.') and p.suffix == '.wav') or p.name == 'mix-report.json':
+            shutil.copy2(p, dst / p.name)
+            copied.append(p.name)
+    return copied
 
 
 # --------------------------------------------------------------------------- audio guard / report
@@ -1727,15 +1953,22 @@ def _write_markdown(out, orig, orig_a, final, final_a, rounds_log, edits, diff, 
     names = ['melody', 'harmony', 'thematic', 'narrative', 'craft']
     labels = dict(melody='旋律（25%）', harmony='和声（25%）', thematic='主题发展（20%）',
                   narrative='音乐叙事（20%）', craft='谱面工艺（10%）')
+    g = guard or {}
+    delivery = g.get('delivery') or {}
+    ag = g.get('audio_guard') or {}
     L = ['# P2 Composition Critic — 受控音符级修改报告', '']
     L.append('> 评分为**启发式作曲/乐理指标**（音程、和弦、声部进行、主题轮廓、段落能量等），不是真人审美判断；请结合试听。')
     L.append('> 本工具**只修改音符事件**（音高/时值/力度/少量增删音），不改乐器、轨道、角色、速度图、段落与混音设置；'
              '原谱与原音频不覆盖；每处修改均有 before/after 与理由，受编辑预算与护栏约束。')
-    L.append('> 引擎：Engine v2.2（身份/时长/DC 修正）；音频参考评价器：evaluator 2.1+；P2 Composition Critic p2.0。')
+    L.append('> 引擎：Engine v2.3（含 Engine v2.2 身份/时长/DC 修正与 P2.1 音频护栏修正）；音频参考评价器：evaluator 2.1+；P2 Composition Critic p2.1。')
     L.append('')
     if dry_run:
         L.append('> 本次为 **plan-only**：仅分析与计划，不修改总谱、不渲染音频。')
         L.append('')
+        lk = g.get('locks') if g else None
+        if lk:
+            L.append(f"- 锁定项：轨道 {lk.get('tracks')}，段落 {lk.get('sections')}，和弦={lk.get('chords')}，乐器={lk.get('instruments')}")
+            L.append('')
         L.append('## 计划使用的算子')
         L.append('')
         for p in (plan or []):
@@ -1786,12 +2019,41 @@ def _write_markdown(out, orig, orig_a, final, final_a, rounds_log, edits, diff, 
         for a, b, c in rows:
             L.append(f'| {a} | {b} | {c} |')
         L.append('')
+        if delivery:
+            L.append('## 交付与音频护栏')
+            L.append('')
+            L.append(f"- 交付版本：**{delivery.get('status', '—')}**（交付轮次 {delivery.get('delivered_round', '—')}）")
+            if delivery.get('fallback_reason'):
+                L.append(f"- 回退/保留原因：{delivery['fallback_reason']}")
+            if ag.get('enabled'):
+                L.append(f"- 音频护栏：单轮上限 {ag.get('max_round_drop')} 分，累计上限 {ag.get('max_total_drop')} 分（相对原始版本）；"
+                         f"baseline {ag.get('baseline_total')} → 交付 {ag.get('final_total')}（累计下降 {ag.get('total_drop')}）")
+                for tr in ag.get('trace', []):
+                    if tr.get('round', 0) > 0:
+                        L.append(f"  - 轮 {tr['round']} 音频 {tr['audio_total']}（较上轮 {tr['drop_from_prev']:+.2f}，较原始 {tr['drop_from_baseline']:+.2f}）")
+                for rr in ag.get('rejected_rounds', []):
+                    L.append(f"  - **拒绝** 轮 {rr.get('round')}：{rr.get('reason')}")
+                for ex in ag.get('exceptions', []):
+                    L.append(f"  - **音频评价异常** 轮 {ex.get('round')}：`{ex.get('error')}` → 回退到最后一个通过验证的版本，未接受该轮修改")
+                if ag.get('baseline_error'):
+                    L.append(f"  - **基线音频评价失败**：`{ag['baseline_error']}` → 未接受任何音符修改，交付原始版本")
+            else:
+                L.append('- 音频护栏：未启用（`--no-render`）；本次仅做结构/音符护栏，无音频验证。')
+            lk = g.get('locks')
+            if lk:
+                L.append(f"- 用户锁定：轨道 {lk.get('tracks')}、段落 {lk.get('sections')}、和弦={lk.get('chords')}、乐器={lk.get('instruments')}（锁定内容逐项校验未被修改）")
+            L.append('')
         if audio and audio.get('before'):
             L.append('### 音频参考（music_critic Engine v2.2，仅作护栏与参考）')
             L.append('')
             L.append(f"- 修改前音频总分：{audio['before']['total']:.2f}；修改后：{audio['after']['total']:.2f}（{audio['after']['total'] - audio['before']['total']:+.2f}）")
-            L.append(f"- 音频护栏：{'通过（未显著变差）' if audio.get('guard_ok') else '未通过/未运行'}；"
-                     f"音频评价不参与音符级接受判定，只用于防止大幅退化。")
+            L.append(f"- 音频护栏：{'通过（未超过单轮/累计下降上限）' if audio.get('guard_ok') else '未通过/未运行'}；"
+                     f"音频评价不参与音符级接受判定，只用于防止大幅退化；未通过护栏的候选不会成为默认交付版本。")
+            L.append('')
+        elif audio and audio.get('error'):
+            L.append('### 音频参考')
+            L.append('')
+            L.append(f"- 音频评价失败：`{audio['error']}`；未接受任何音符修改，交付原始版本（未通过护栏的候选不会被交付）。")
             L.append('')
         L.append('### 识别到的作曲问题（修改前）')
         L.append('')
@@ -1808,10 +2070,13 @@ def _write_markdown(out, orig, orig_a, final, final_a, rounds_log, edits, diff, 
         L.append('')
         for r in rounds_log:
             if r.get('rejected'):
-                L.append(f"- Round {r['round']}：被拒绝（{r['rejected']}）")
+                L.append(f"- Round {r['round']}：**被拒绝**（{r['rejected']}）" +
+                         (f"，音频 {r['audio_total']:.2f}" if r.get('audio_total') is not None else ''))
             else:
                 L.append(f"- Round {r['round']}：总分 {r['total']:.2f}，接受 {r['edits']} 处修改，算子 {', '.join(r.get('ops', [])) or '—'}"
                          + (f"，音频参考 {r['audio_total']:.2f}" if r.get('audio_total') is not None else ''))
+            if r.get('audio_error'):
+                L.append(f"  - 异常：`{r['audio_error']}`")
         L.append('')
         L.append('## 受控音符修改清单')
         L.append('')
@@ -1827,21 +2092,27 @@ def _write_markdown(out, orig, orig_a, final, final_a, rounds_log, edits, diff, 
         L.append('')
         L.append('## 护栏校验')
         L.append('')
-        g = guard
         L.append(f"- 仅音符事件改动（轨道/乐器/角色/role_map/lead_intent/tempo_map/段落/时长/混音/expression 不变）：{'通过' if g.get('structure_ok') else '未通过'}")
         L.append(f"- 编辑预算：{g.get('edits_used')} / {g.get('max_edits')}（原始事件 {g.get('orig_events')}，上限 {g.get('max_edit_fraction', 0):.0%}）")
         L.append(f"- 音域/重叠/时长覆盖/audit：{'通过' if g.get('events_ok') else '未通过'}；"
                  f"改动事件数（diff）{g.get('changed_events')}；"
                  f"音域越界 {g.get('out_of_range')}，重叠 {g.get('overlaps')}；"
                  f"audit 警告 {len(g.get('audit_warnings', []))} 条")
+        lk = g.get('locks')
+        if lk:
+            L.append(f"- 锁定内容：轨道 {lk.get('tracks')}、段落 {lk.get('sections')}、和弦={lk.get('chords')}、乐器={lk.get('instruments')}（候选校验强制不变）")
+        L.append(f"- 音频护栏结论：{'通过（交付版本已通过音频验证）' if g.get('audio_guard_ok') is True else ('未通过/未验证' if g.get('audio_guard_ok') is False else '未启用')}；"
+                 f"交付状态：{delivery.get('status', '—')}")
         L.append(f"- 原始总谱/音频未覆盖：输出目录为新目录；原文件保持只读。")
         L.append('')
     L.append('## 说明与局限')
     L.append('')
     L.append('- 权重：旋律 25%、和声 25%、主题发展 20%、音乐叙事 20%、谱面工艺 10%；所有指标为启发性统计，不等于听感或艺术价值。')
-    L.append('- 受控编辑预算默认不超过原始事件数的 20%（可调）；单算子有每小节上限；每轮采用贪心 A/B，仅接受总分提高的修改。')
-    L.append('- 音频由 music_critic v2.2 评估，仅作护栏（防止大幅退化）与参考，不参与音符级接受判定；音符级目标不代表音频分数一定提高。')
+    L.append('- 受控编辑预算默认不超过原始事件数的 20%（可调，0 表示零编辑）；单算子有每小节上限；每轮采用贪心 A/B，仅接受总分提高的修改。')
+    L.append('- 音频由 music_critic v2.2 评估，仅作护栏（单轮与累计下降上限，防大幅退化）与参考，不参与音符级接受判定；'
+             '音符级目标不代表音频分数一定提高；未通过音频护栏的候选不会成为默认交付版本，评价异常时回退到最后一个通过验证的版本。')
     L.append('- 不改变调性/编制/角色/主题身份（原动机轮廓在主题召回/变奏中保留）；不生成新声部轨道；新增音符仅限经过/辅助音、终止低音/和弦音与高潮重音。')
+    L.append('- 用户锁定项（旋律轨/段落/和弦/乐器）在算子层跳过并在校验层强制检查；锁定内容不会被自动修改。')
     L.append('- 若用户仅需审阅，使用 `--plan-only`；不要用本工具覆盖历史版本；每次输出新目录并保留 diff。')
     L.append('')
     (out / 'composition-critic-report.md').write_text('\n'.join(L))
@@ -1849,15 +2120,32 @@ def _write_markdown(out, orig, orig_a, final, final_a, rounds_log, edits, diff, 
 
 # --------------------------------------------------------------------------- main loop
 def critique_composition(score, out, rounds=3, max_edit_fraction=0.2, render_audio=True,
-                         dry_run=False, engine=None, verbose=False):
-    """Controlled note-level composition review and revision.
+                         dry_run=False, engine=None, verbose=False, locks=None,
+                         max_round_audio_drop=3.0, max_total_audio_drop=3.0):
+    """Controlled note-level composition review and revision (Engine v2.3 / P2.1).
 
-    Returns a summary dict; writes the revised score, note diff, analyses,
-    report and (optionally) rendered audio into a new ``out`` directory.
+    Guardrails: source untouched; only note events changed; edit budget = strict
+    ``floor(max_edit_fraction * events)`` (0 means zero edits; values outside
+    [0, 1] raise ValueError); per-round + cumulative audio-drop limits; an audio
+    evaluation exception rejects the round and keeps the last verified version;
+    the delivered score/audio is always the last version that passed every
+    guard (original fallback when none). Locks (tracks/sections/chords/instruments)
+    are enforced in operators and in validation.
+
+    Returns a summary dict; writes revised score, diff, analyses, report and
+    (optionally) rendered audio into a new ``out`` directory.
     """
     out = Path(out)
     if out.exists():
         raise FileExistsError(out)
+    try:
+        mf = float(max_edit_fraction)
+    except (TypeError, ValueError):
+        raise ValueError('max_edit_fraction must be a number between 0 and 1')
+    if not 0.0 <= mf <= 1.0:
+        raise ValueError('Edit fraction must be between 0 and 1')
+    if float(max_round_audio_drop) < 0 or float(max_total_audio_drop) < 0:
+        raise ValueError('audio drop limits must be non-negative')
     rounds = int(max(1, min(6, rounds)))
     prepared = deepcopy(score)
     trackmod.ensure_track_ids(prepared)
@@ -1869,22 +2157,27 @@ def critique_composition(score, out, rounds=3, max_edit_fraction=0.2, render_aud
         prepared['engine'] = 'auto' if any(n not in (*VOICES, *DRUMS) for n in instrs) else 'synth'
     orig = deepcopy(prepared)
     orig_event_count = sum(len(t.get('events', [])) for t in orig['tracks'])
-    max_edits = max(1, int(round(max_edit_fraction * orig_event_count)))
+    # strict budget: floor(), never a hidden minimum of 1; 0 => zero edits allowed
+    max_edits = int(math.floor(mf * orig_event_count + 1e-9))
     orig_a = analyze_composition(orig)
+    lock_info = resolve_locks(orig, locks)
 
     if dry_run:
         out.mkdir(parents=True)
         plan = _op_plan(orig_a)
         full = dict(version=COMPOSITION_VERSION, engine_version=ENGINE_VERSION, dry_run=True,
                     original_only=True, before=orig_a, plan=plan, issues=orig_a['issues'],
-                    guardrails=dict(planned_budget=max_edits, max_edit_fraction=max_edit_fraction,
-                                    orig_events=orig_event_count, notes=orig_a['raw']['craft']['notes']),
+                    locks=lock_info,
+                    guardrails=dict(planned_budget=max_edits, max_edit_fraction=mf,
+                                    orig_events=orig_event_count, notes=orig_a['raw']['craft']['notes'],
+                                    locks=lock_info),
                     note='plan-only: no score files were modified or rendered')
         (out / 'composition-analysis.json').write_text(json.dumps(full, indent=2, ensure_ascii=False))
         (out / 'plan.json').write_text(json.dumps(plan, indent=2, ensure_ascii=False))
-        _write_markdown(out, orig, orig_a, orig, orig_a, [], [], [], {}, None, dry_run=True, plan=plan)
+        _write_markdown(out, orig, orig_a, orig, orig_a, [], [], [], {'locks': lock_info}, None,
+                        dry_run=True, plan=plan)
         return dict(out=str(out), dry_run=True, total=orig_a['total'], subscores=orig_a['subscores'],
-                    plan=plan, edits=0, report=str(out / 'composition-critic-report.md'))
+                    plan=plan, edits=0, locks=lock_info, report=str(out / 'composition-critic-report.md'))
 
     out.mkdir(parents=True)
     (out / 'rounds').mkdir()
@@ -1894,118 +2187,258 @@ def critique_composition(score, out, rounds=3, max_edit_fraction=0.2, render_aud
     rounds_log = []
     audio_before = audio_after = None
     audio_guard_ok = None
+    audio_trace = []
+    rejected_rounds = []
+    exceptions = []
+    baseline_error = None
+    baseline_ok = False
+    verified = None
+    prev_audio = None
+    delivery = dict(status='original', delivered_round=0, fallback_reason=None,
+                    audio_guard_enabled=bool(render_audio))
+    audio_guard_detail = dict(enabled=bool(render_audio), max_round_drop=float(max_round_audio_drop),
+                              max_total_drop=float(max_total_audio_drop), baseline_total=None,
+                              final_total=None, total_drop=None, delivered_round=None, ok=None,
+                              trace=[], rejected_rounds=[], exceptions=[], fallback_reason=None,
+                              baseline_error=None)
     work = Path(tempfile.mkdtemp(prefix='comp-critic-'))
     try:
-        prev_audio = None
         if render_audio:
-            audio_before = _audio_eval(orig, work / 'audio-before', engine)
-            prev_audio = audio_before['total']
-        for r in range(1, rounds + 1):
-            round_start = deepcopy(current)
-            round_analysis = cur_a
-            round_edits = []
-            round_ops = []
-            ctx = _context(current)
-            for opname in OPS:
-                remaining = max_edits - len(all_edits)
-                if remaining <= 0:
+            try:
+                audio_before = _audio_eval(orig, work / 'audio-before', engine)
+                baseline_ok = True
+                prev_audio = audio_before['total']
+                audio_guard_detail['baseline_total'] = audio_before['total']
+                verified = dict(score=deepcopy(orig), audio=audio_before, folder=work / 'audio-before',
+                                round=0, edits_len=0)
+                audio_trace.append(dict(round=0, total=audio_before['total'], drop_from_prev=0.0,
+                                        drop_from_baseline=0.0, accepted=True))
+            except Exception as e:
+                baseline_error = f'{type(e).__name__}: {e}'
+                baseline_ok = False
+                audio_guard_detail['baseline_error'] = baseline_error
+                audio_guard_detail['ok'] = False
+                delivery = dict(status='original-fallback', delivered_round=0,
+                                fallback_reason=f'baseline audio evaluation failed: {baseline_error}',
+                                audio_guard_enabled=True)
+                audio_guard_ok = False
+        if not (render_audio and not baseline_ok):
+            for r in range(1, rounds + 1):
+                round_start = deepcopy(current)
+                round_analysis = cur_a
+                round_edits = []
+                round_ops = []
+                round_start_len = len(all_edits)
+                ctx = _context(current, lock_info)
+                for opname in OPS:
+                    remaining = max_edits - len(all_edits)
+                    if remaining <= 0:
+                        break
+                    if opname == 'strengthen_cadence':
+                        # cadence work needs the full final bar + approach bass + an intermediate bar
+                        op_limit = min(remaining, 12)
+                    else:
+                        op_limit = min(remaining, max(2, min(10, int(round(0.035 * orig_event_count)) + 1)))
+                    cand = deepcopy(current)
+                    try:
+                        edits = OP_FUNCS[opname](cand, ctx, op_limit)
+                    except Exception:
+                        edits = []
+                    if not edits:
+                        continue
+                    _sort_all(cand)
+                    ok, reasons = _validate_candidate(orig, cand, max_edits, len(all_edits) + len(edits),
+                                                      orig_event_count, locks=lock_info)
+                    if not ok:
+                        if verbose:
+                            print(f'  reject {opname}: {reasons[:2]}')
+                        continue
+                    na = analyze_composition(cand)
+                    if na['total'] >= cur_a['total'] + 0.05:
+                        for e in edits:
+                            e['round'] = r
+                        current = cand
+                        cur_a = na
+                        all_edits.extend(edits)
+                        round_edits.extend(edits)
+                        round_ops.append(opname)
+                        ctx = _context(current, lock_info)
+                        if verbose:
+                            print(f'  round {r} accept {opname}: +{len(edits)} edits → {cur_a["total"]:.2f}')
+                if not round_edits:
                     break
-                if opname == 'strengthen_cadence':
-                    # cadence work needs the full final bar + approach bass + an intermediate bar
-                    op_limit = min(remaining, 12)
-                else:
-                    op_limit = min(remaining, max(2, min(10, int(round(0.035 * orig_event_count)) + 1)))
-                cand = deepcopy(current)
-                try:
-                    edits = OP_FUNCS[opname](cand, ctx, op_limit)
-                except Exception:
-                    edits = []
-                if not edits:
-                    continue
-                _sort_all(cand)
-                ok, reasons = _validate_candidate(orig, cand, max_edits, len(all_edits) + len(edits),
-                                                  orig_event_count)
-                if not ok:
-                    if verbose:
-                        print(f'  reject {opname}: {reasons[:2]}')
-                    continue
-                na = analyze_composition(cand)
-                if na['total'] >= cur_a['total'] + 0.05:
-                    for e in edits:
-                        e['round'] = r
-                    current = cand
-                    cur_a = na
-                    all_edits.extend(edits)
-                    round_edits.extend(edits)
-                    round_ops.append(opname)
-                    ctx = _context(current)
-                    if verbose:
-                        print(f'  round {r} accept {opname}: +{len(edits)} edits → {cur_a["total"]:.2f}')
-            if not round_edits:
-                break
-            audio_round = None
-            if render_audio:
-                try:
-                    audio_round = _audio_eval(current, work / f'audio-round{r}', engine)
-                except Exception:
-                    audio_round = None
-                if audio_round is not None and prev_audio is not None and audio_round['total'] < prev_audio - 3.0:
-                    # audio guard: revert the whole round
-                    current = round_start
-                    cur_a = round_analysis
-                    all_edits = all_edits[:len(all_edits) - len(round_edits)]
-                    rounds_log.append(dict(round=r, rejected=f'audio guard ({audio_round["total"]:.2f} < {prev_audio:.2f} - 3)',
-                                           total=cur_a['total'], edits=0, ops=[], audio_total=audio_round['total']))
-                    audio_guard_ok = False
-                    break
-                if audio_round is not None:
+                audio_round = None
+                audio_error = None
+                detail = None
+                if render_audio:
+                    try:
+                        audio_round = _audio_eval(current, work / f'audio-round{r}', engine)
+                    except Exception as e:
+                        audio_error = f'{type(e).__name__}: {e}'
+                    if audio_error is not None:
+                        # audio evaluation failed: reject the whole round, keep last verified version
+                        current = round_start
+                        cur_a = round_analysis
+                        all_edits = all_edits[:round_start_len]
+                        exceptions.append(dict(round=r, error=audio_error))
+                        rejected_rounds.append(dict(round=r, reason=f'audio evaluation failed: {audio_error}'))
+                        rounds_log.append(dict(round=r, kept=False,
+                                               rejected=f'audio evaluation failed: {audio_error}',
+                                               total=cur_a['total'], subscores=cur_a['subscores'],
+                                               edits=0, ops=[], audio_total=None, audio_error=audio_error,
+                                               audio_drop_from_prev=None, audio_drop_from_baseline=None))
+                        if verbose:
+                            print(f'round {r}: rejected — audio evaluation failed: {audio_error}')
+                        break
+                    ok_a, a_reasons, detail = _check_audio_guard(
+                        audio_round['total'], audio_before['total'], prev_audio,
+                        float(max_round_audio_drop), float(max_total_audio_drop))
+                    if not ok_a:
+                        # single-round or cumulative audio drop exceeded: reject round, keep last verified
+                        current = round_start
+                        cur_a = round_analysis
+                        all_edits = all_edits[:round_start_len]
+                        reason = 'audio guard: ' + '; '.join(a_reasons)
+                        rejected_rounds.append(dict(round=r, reason=reason, **detail))
+                        rounds_log.append(dict(round=r, kept=False, rejected=reason,
+                                               total=cur_a['total'], subscores=cur_a['subscores'],
+                                               edits=0, ops=[], audio_total=audio_round['total'],
+                                               audio_drop_from_prev=detail['drop_from_prev'],
+                                               audio_drop_from_baseline=detail['drop_from_baseline']))
+                        if verbose:
+                            print(f'round {r}: rejected — {reason}')
+                        break
                     prev_audio = audio_round['total']
-            rounds_log.append(dict(round=r, total=cur_a['total'], subscores=cur_a['subscores'],
-                                   edits=len(round_edits), ops=round_ops,
-                                   issues=cur_a['issues'],
-                                   audio_total=(audio_round['total'] if audio_round is not None else None)))
-            if verbose:
-                print(f'round {r}: composition {cur_a["total"]:.2f} edits {len(round_edits)} '
-                      f'ops {round_ops} audio {audio_round["total"] if audio_round is not None else "—"}')
-            if cur_a['total'] >= 99.5:
-                break
-        # finalise
+                    verified = dict(score=deepcopy(current), audio=audio_round,
+                                    folder=work / f'audio-round{r}', round=r, edits_len=len(all_edits))
+                    audio_trace.append(dict(round=r, accepted=True, **detail))
+                rounds_log.append(dict(round=r, kept=True, total=cur_a['total'], subscores=cur_a['subscores'],
+                                       edits=len(round_edits), ops=round_ops, issues=cur_a['issues'],
+                                       audio_total=(audio_round['total'] if audio_round is not None else None),
+                                       audio_drop_from_prev=(detail['drop_from_prev'] if detail else None),
+                                       audio_drop_from_baseline=(detail['drop_from_baseline'] if detail else None)))
+                if verbose:
+                    print(f'round {r}: composition {cur_a["total"]:.2f} edits {len(round_edits)} '
+                          f'ops {round_ops} audio {audio_round["total"] if audio_round is not None else "—"}')
+                if cur_a['total'] >= 99.5:
+                    break
+        # ---------------- delivery decision: only verified/guard-passing versions may be delivered
+        audio_guard_detail['trace'] = audio_trace
+        audio_guard_detail['rejected_rounds'] = rejected_rounds
+        audio_guard_detail['exceptions'] = exceptions
+        if render_audio:
+            if not baseline_ok:
+                current = deepcopy(orig)
+                cur_a = orig_a
+                all_edits = []
+                audio_after = None
+                audio_guard_ok = False
+                delivery = dict(status='original-fallback', delivered_round=0,
+                                fallback_reason=f'baseline audio evaluation failed: {baseline_error}',
+                                audio_guard_enabled=True)
+                audio_guard_detail['ok'] = False
+                audio_guard_detail['fallback'] = True
+                if (work / 'audio-before').exists():
+                    _copy_audio_artifacts(work / 'audio-before', out)
+            else:
+                deliver_score = verified['score']
+                deliver_audio = verified['audio']
+                deliver_round = verified['round']
+                deliver_edits = all_edits[:verified['edits_len']]
+                current = deepcopy(deliver_score)
+                cur_a = analyze_composition(current)
+                all_edits = deliver_edits
+                audio_after = deliver_audio
+                audio_guard_ok = True
+                audio_guard_detail['final_total'] = deliver_audio['total']
+                audio_guard_detail['total_drop'] = round(audio_before['total'] - deliver_audio['total'], 2)
+                audio_guard_detail['delivered_round'] = deliver_round
+                audio_guard_detail['ok'] = True
+                if deliver_round == 0:
+                    if rejected_rounds or exceptions:
+                        rr = rejected_rounds[0] if rejected_rounds else exceptions[0]
+                        frm = f'round {rr["round"]}: {rr.get("reason") or ("audio evaluation failed: " + rr.get("error", ""))}'
+                        delivery = dict(status='original-fallback', delivered_round=0,
+                                        fallback_reason=frm, audio_guard_enabled=True)
+                    else:
+                        delivery = dict(status='original', delivered_round=0, fallback_reason=None,
+                                        audio_guard_enabled=True)
+                else:
+                    frm = None
+                    if rejected_rounds or exceptions:
+                        rr = rejected_rounds[0] if rejected_rounds else exceptions[0]
+                        frm = f'kept last audio-verified round {deliver_round}; rejected round {rr["round"]}: ' + \
+                              (rr.get('reason') or ('audio evaluation failed: ' + rr.get('error', '')))
+                    delivery = dict(status='revised', delivered_round=deliver_round,
+                                    fallback_reason=frm, audio_guard_enabled=True)
+                if rejected_rounds or exceptions:
+                    audio_guard_detail['fallback_reason'] = delivery['fallback_reason']
+                audio_guard_detail['fallback'] = delivery['status'] == 'original-fallback'
+                copied = _copy_audio_artifacts(verified['folder'], out)
+                if not copied:
+                    audio_guard_detail['artifact_warning'] = 'no audio artifacts found in the verified folder'
+        else:
+            accepted = [x for x in rounds_log if x.get('kept')]
+            delivery = dict(status=('revised-composition-only' if all_edits else 'original'),
+                            delivered_round=len(accepted), fallback_reason=None,
+                            audio_guard_enabled=False)
+            audio_guard_detail['ok'] = None
+            audio_guard_ok = None
+        # ---------------- final validation on the delivered version
         _sort_all(current)
-        ok, reasons = _validate_candidate(orig, current, max_edits, len(all_edits), orig_event_count)
+        ok, reasons = _validate_candidate(orig, current, max_edits, len(all_edits), orig_event_count,
+                                          locks=lock_info)
         diff = _diff_events(orig, current)
         warnings = audit(current)
         changed_events = sum(len(x['removed']) + len(x['added']) for x in diff)
         structure_ok = (not reasons)
-        events_ok = not any('outside' in x or 'overlap' in x or 'coverage' in x or 'audit' in x or 'sorted' in x for x in reasons)
-        # audio guard/reference
-        if render_audio:
-            audio_after = _audio_eval(current, out, engine)
-            audio_guard_ok = bool(audio_before is not None and
-                                  audio_after['total'] >= audio_before['total'] - 3.0)
+        events_ok = not any('outside' in x or 'overlap' in x or 'coverage' in x or 'audit' in x or 'sorted' in x
+                            for x in reasons)
         guard = dict(structure_ok=structure_ok, events_ok=events_ok, notes_only=True,
                      edits_used=len(all_edits), max_edits=max_edits,
-                     max_edit_fraction=max_edit_fraction, orig_events=orig_event_count,
+                     max_edit_fraction=mf, orig_events=orig_event_count,
                      changed_events=changed_events, audit_warnings=warnings,
                      out_of_range=cur_a['raw']['craft']['out_of_range'],
                      overlaps=cur_a['raw']['craft']['overlaps'],
-                     audio_guard_ok=audio_guard_ok, reasons=reasons)
-        # write outputs
+                     audio_guard_ok=audio_guard_ok,
+                     audio_guard=audio_guard_detail,
+                     delivery=delivery,
+                     locks=lock_info,
+                     reasons=reasons,
+                     ok=bool(structure_ok and events_ok and audio_guard_ok is not False and not reasons))
+        audio_summary = None
+        if render_audio:
+            if audio_before is not None and audio_after is not None:
+                audio_summary = dict(
+                    before=dict(total=audio_before['total'], subscores=audio_before['subscores']),
+                    after=dict(total=audio_after['total'], subscores=audio_after['subscores']),
+                    guard_ok=audio_guard_ok, guard=audio_guard_detail,
+                    delivered_round=delivery['delivered_round'],
+                    note='audio reference/guard only (music_critic Engine v2.2); per-round + cumulative limits; '
+                         'only audio-verified versions may be delivered')
+            else:
+                audio_summary = dict(before=None, after=None, guard_ok=False, guard=audio_guard_detail,
+                                     error=baseline_error,
+                                     note='baseline audio evaluation failed; no edits delivered; original preserved')
+        # ---------------- write outputs
         (out / 'input-score.json').write_text(json.dumps(orig, indent=2, ensure_ascii=False))
         (out / 'score.json').write_text(json.dumps(current, indent=2, ensure_ascii=False))
         summary = dict(
             version=COMPOSITION_VERSION, engine_version=ENGINE_VERSION,
+            release='2.3',
             before=dict(total=orig_a['total'], subscores=orig_a['subscores'], issues=orig_a['issues']),
             after=dict(total=cur_a['total'], subscores=cur_a['subscores'], issues=cur_a['issues']),
             improvement=round(cur_a['total'] - orig_a['total'], 2),
-            rounds=rounds_log, edits=all_edits, guardrails=guard,
-            audio=(dict(before=dict(total=audio_before['total'], subscores=audio_before['subscores']),
-                        after=dict(total=audio_after['total'], subscores=audio_after['subscores']),
-                        guard_ok=audio_guard_ok,
-                        note='audio reference/guard only (music_critic Engine v2.2); not used for note-level acceptance')
-                   if audio_before is not None and audio_after is not None else None),
-            note='heuristic composition indicators; controlled note-level edits only; not a human aesthetic judgement')
+            rounds=rounds_log, edits=all_edits, guardrails=guard, locks=lock_info,
+            delivery=delivery, delivery_status=delivery['status'],
+            audio_guard_ok=audio_guard_ok, audio_guard=audio_guard_detail,
+            ok=guard['ok'],
+            audio=audio_summary,
+            note='heuristic composition indicators; controlled note-level edits only; guardrails enforced; '
+                 'not a human aesthetic judgement')
         (out / 'composition-analysis.json').write_text(json.dumps(summary, indent=2, ensure_ascii=False))
         nd = dict(summary=dict(edits=len(all_edits), changed_events=changed_events,
+                               delivery=delivery,
                                per_track=[dict(track_index=x['track_index'], track_id=x['track_id'],
                                                instrument=x['instrument'], before=x['before_count'],
                                                after=x['after_count'], removed=len(x['removed']),
@@ -2016,18 +2449,24 @@ def critique_composition(score, out, rounds=3, max_edit_fraction=0.2, render_aud
         (out / 'rounds').mkdir(exist_ok=True)
         for rl in rounds_log:
             (out / 'rounds' / f"round-{rl['round']}.json").write_text(json.dumps(rl, indent=2, ensure_ascii=False))
-        if render_audio and audio_after is not None:
-            (out / 'audio-evaluation.json').write_text(json.dumps(
-                dict(before=audio_before, after=audio_after, guard_ok=audio_guard_ok,
-                     note='music_critic Engine v2.2 heuristic audio metrics; guard/reference only'),
-                indent=2, ensure_ascii=False))
+        if render_audio:
+            ae = dict(before=audio_before, after=audio_after, guard_ok=audio_guard_ok,
+                      guard=audio_guard_detail, delivery=delivery,
+                      note='music_critic Engine v2.2 heuristic audio metrics; per-round + cumulative guard; '
+                           'reference only; only guard-passing versions are delivered')
+            if baseline_error:
+                ae['error'] = baseline_error
+            (out / 'audio-evaluation.json').write_text(json.dumps(ae, indent=2, ensure_ascii=False))
         _write_markdown(out, orig, orig_a, current, cur_a, rounds_log, all_edits, diff, guard,
-                        summary.get('audio'))
+                        audio_summary)
         return dict(out=str(out), total=cur_a['total'], before_total=orig_a['total'],
                     improvement=round(cur_a['total'] - orig_a['total'], 2),
                     subscores_before=orig_a['subscores'], subscores_after=cur_a['subscores'],
                     edits=len(all_edits), edits_log=all_edits, rounds=rounds_log,
-                    guardrails=guard, audio=summary['audio'],
+                    guardrails=guard, audio=audio_summary,
+                    delivery=delivery, delivery_status=delivery['status'],
+                    audio_guard_ok=audio_guard_ok, audio_guard=audio_guard_detail,
+                    locks=lock_info, ok=guard['ok'],
                     score=str(out / 'score.json'), report=str(out / 'composition-critic-report.md'),
                     diff=str(out / 'notes-diff.json'), analysis=str(out / 'composition-analysis.json'))
     finally:
@@ -2040,10 +2479,22 @@ if __name__ == '__main__':
     ap.add_argument('output', type=Path, help='new output directory')
     ap.add_argument('--rounds', type=int, default=3, help='greedy A/B rounds (1..6)')
     ap.add_argument('--max-edit-fraction', type=float, default=0.2,
-                    help='max changed events as a fraction of original events (default 0.2)')
+                    help='max changed events as a fraction of original events, 0..1 (default 0.2; 0 = no edits)')
     ap.add_argument('--no-render', action='store_true', help='composition-only (no audio render/guard)')
     ap.add_argument('--plan-only', action='store_true', help='analyse and propose a plan; no edits, no render')
     ap.add_argument('--engine', choices=['auto', 'gm', 'vsco', 'vpo', 'synth'])
+    ap.add_argument('--max-audio-drop-per-round', type=float, default=3.0,
+                    help='max audio-score drop from the previous verified round (default 3.0)')
+    ap.add_argument('--max-audio-drop-total', type=float, default=3.0,
+                    help='max cumulative audio-score drop vs the original (default 3.0)')
+    ap.add_argument('--lock-melody', nargs='+', default=None,
+                    help='lock these melody tracks (track_id or 1-based index): no note edits')
+    ap.add_argument('--lock-chords', action='store_true',
+                    help='lock the per-bar chord progression (root + triad)')
+    ap.add_argument('--lock-sections', nargs='+', default=None,
+                    help='lock these sections (name or 1-based index): no note edits inside')
+    ap.add_argument('--lock-instruments', nargs='*', default=None,
+                    help='lock instrumentation (no values = lock the current instruments)')
     ap.add_argument('--brief', help='compose a new original score from this brief first')
     ap.add_argument('--seed', type=int, default=1966)
     ap.add_argument('--seconds', type=float)
@@ -2062,7 +2513,12 @@ if __name__ == '__main__':
             ap.error('score.json or --brief is required')
         sc = json.loads(a.score.read_text())
         eng = a.engine
+    locks = dict(tracks=a.lock_melody or [], sections=a.lock_sections or [],
+                 chords=bool(a.lock_chords), instruments=a.lock_instruments)
     rep = critique_composition(sc, a.output, rounds=a.rounds, max_edit_fraction=a.max_edit_fraction,
                                render_audio=not a.no_render, dry_run=a.plan_only,
-                               engine=eng, verbose=a.verbose)
+                               engine=eng, verbose=a.verbose, locks=locks,
+                               max_round_audio_drop=a.max_audio_drop_per_round,
+                               max_total_audio_drop=a.max_audio_drop_total)
     print(json.dumps({k: v for k, v in rep.items() if k not in ('edits_log',)}, indent=2, ensure_ascii=False))
+    sys.exit(0 if rep.get('ok', True) else 2)

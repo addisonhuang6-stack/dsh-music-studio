@@ -54,6 +54,24 @@ reference 75.36 → 77.06); the two-violin/two-cello piece rises 70.62 → 80.44
 (+9.82) with track identity preserved. See
 [`P2_COMPOSITION_CRITIC_REPORT.md`](P2_COMPOSITION_CRITIC_REPORT.md).
 
+**Engine v2.3 (2026-12-26)** fixes three guardrail problems found in independent
+review of P2 and adds the unified director: (a) audio guard now enforces **both
+a per-round drop limit and a cumulative drop limit vs the original**, rejects
+and rolls back the whole round, and only ever delivers an audio-verified version
+(original fallback otherwise); (b) an audio-evaluation failure now rejects the
+round and keeps the last verified version (baseline failure → no edits,
+`ok=false`); (c) edit budget is strictly `floor(fraction * events)` — `0` means
+zero edits, invalid fractions raise `ValueError`. It also adds **user locks**
+(`--lock-melody`, `--lock-chords`, `--lock-sections`, `--lock-instruments`) and
+`scripts/music_director.py`: multi-candidate originals (brief seeds or P2
+budgets) → note-level review → sampled render → music-critic optimisation →
+composite scoring (composition 40 %, audio 35 %, brief compliance 15 %, intent
+preservation 10 %) with independent hard constraints; originals are permanent
+candidates, ineligible candidates can never be delivered, and if nothing is
+eligible no `best/` is produced. Validated on real samples across 48 s
+orchestral, 24 s chamber, 36 s orchestral and a locked run; see
+[`V23_REPORT.md`](V23_REPORT.md).
+
 ## Quick start
 
 Use Python 3.12 with NumPy. The built-in synth needs no samples.
@@ -354,6 +372,78 @@ Outputs: `score.json`, `input-score.json`, `notes-diff.json`,
 `music-engine-upgrade/p2-composition-critic/` (`demo-48s/`,
 `duplicate-voices/`, `plan-only-48s/`).
 
+### 8. Engine v2.3 Music Director — `scripts/music_director.py`
+
+`music_director.py` connects the two critics into one pipeline:
+
+```
+brief / original score
+      -> multiple original candidates (brief: different seeds; score: P2 budgets)
+      -> Composition Critic p2.1 (controlled note edits, locks, guards)
+      -> sampled render -> Music Critic Engine v2.2 (mix/performance; no note edits)
+      -> composite score + hard constraints -> best eligible candidate (best/)
+```
+
+**Composite score** (user-proposed weights): composition 40 % + audio 35 % +
+user-brief compliance 15 % (duration/instruments/mood-energy arc/tempo/mode/
+keywords) + original-intent preservation 10 % (lead contour, harmonic plan,
+instrumentation/roles, tempo/sections, note retention; originals = 100).
+
+**Hard constraints** (independent of the composite; any failure → candidate
+ineligible and never delivered): P2 structure/note guardrails; user locks
+untouched; audio evaluation succeeded and three-way duration passed;
+audio-critic anti-gaming checks; audio ≥ source original − `max_audio_drop_total`
+(default 3.0); composition ≥ source − `max_comp_drop` (0.5); compliance ≥ source
+− `max_compliance_drop` (10); intent ≥ `min_intent` (40); if no candidate is
+eligible, no `best/` is written and `ok=false` (CLI exit 2). All original
+scores are permanent candidates; the canonical original is copied to `original/`.
+
+**Candidates**: `--brief` generates `--candidates N` original seeds (all
+originals preserved); `--score` derives candidates per `--candidate-budgets`
+(default 0.15, 0.25). Each P2 source yields a `reviewed` candidate (note-level
+review, rendered/evaluated directly) and an `optimized` candidate (music-critic
+run on that score, notes unchanged). Locked melody/chord material restricts
+brief mode to the canonical original. Outputs per candidate: `score.json`,
+`original-score.json`, `composition/` (P2 artifacts), `audio/` (WAV/stems/
+mix-report; optimised candidates also `critic.json`/`critic-report.md`),
+`notes-diff.json`, `audio-evaluation.json`, `evaluation.json`; plus
+`director.json`, `director-report.md`, `original/`, `best/`. The director also
+records every candidate's `eligible` flag and `violations`.
+
+Real-sample validation (`music-engine-upgrade/v2.3/`, `engine=auto`):
+
+| piece | candidates | delivered (composite) | notes |
+|---|---:|---|---|
+| 48 s dark→hopeful→epic (existing orchestral; budgets 0.15/0.25) | 5 | `reviewed-input-b25` (81.68) | original 78.55; optimised b25 audio 79.95 vs 77.06 but intent 47.21 vs 62.21 → not selected |
+| 24 s calm→happy (chamber; 2 seeds) | 6 | `reviewed-seed1966-b20` (78.80) | originals 72.96 / 73.49 preserved |
+| 36 s dark→epic (orchestral; 2 seeds) | 6 | `reviewed-seed1967-b20` (81.97) | optimised audio 81.34/81.36 but lower intent; reviewed wins |
+| 24 s calm→happy locked (`track-1` melody + chords + `calm` section + instruments) | 3 | `reviewed-seed1966-b20` (74.64) | audio-critic candidate ineligible (`locked sections: tempo map changed`), not delivered |
+
+Guard simulations on real scores: zero budget → 0 edits/events identical on
+three scores; 80→78→76 → round 2 rejected on cumulative −4, round 1 (45 edits,
+audio 78) delivered instead of 74 edits; 80→76 → original fallback; round-1
+evaluator exception → 0 edits/original; baseline exception → `ok=false`,
+`audio_guard_ok=false`. See [`V23_REPORT.md`](V23_REPORT.md) for full tables,
+locks semantics, limitations and commands.
+
+```sh
+# zero budget = strictly no note edits
+python3 scripts/composition_critic.py score.json out --max-edit-fraction 0 --no-render
+
+# director: existing score -> multi-budget candidates -> best eligible
+python3 scripts/music_director.py input-score.json out-dir --engine auto \
+  --candidate-budgets 0.15 0.25 --p2-rounds 3 --audio-rounds 2
+
+# director: brief -> multiple original seeds -> best eligible
+python3 scripts/music_director.py --brief "dark to hopeful to epic" out-dir --seconds 48 \
+  --instruments violin flute oboe horn viola cello contrabass harp timpani \
+  --candidates 2 --engine auto --p2-rounds 3 --audio-rounds 2
+
+# director with locks
+python3 scripts/music_director.py input-score.json out-dir --engine auto \
+  --lock-melody track-1 --lock-chords --lock-sections epic --lock-instruments
+```
+
 ---
 
 ## Score format
@@ -388,7 +478,7 @@ and byte-identical WAV output — verified against the previous release on
 ## Tests
 
 ```sh
-python3 -m unittest discover -s scripts/tests          # 98 engine tests, no samples required
+python3 -m unittest discover -s scripts/tests          # 112 engine tests, no samples required
 DSH_TEST_LIBRARIES=1 python3 -m unittest discover -s scripts/tests
 ```
 
@@ -401,7 +491,10 @@ validation), Engine v2.2 regressions (track_id/index identity with duplicate
 instruments/unison/counterpoint/lead swaps, target-52/actual-48 duration,
 per-channel DC offsets), P2 composition critic (key/chord/motif/energy analysis,
 controlled operators, guardrails, loop/diff/plan-only, audio guard + three-way
-duration), and the original composer/sampler/performance tests.
+duration), Engine v2.3 guard regressions (cumulative/per-round audio drop,
+evaluator exceptions, strict zero budget, locks) and Music Director (composite
+weights, hard constraints, multi-candidate selection, originals, fail-closed,
+CLI), and the original composer/sampler/performance tests.
 Sample-dependent tests skip automatically when the libraries are absent.
 
 The MIT license covers this repository's code and documentation. No sound banks,
